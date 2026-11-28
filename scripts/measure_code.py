@@ -60,7 +60,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 TOOL = "measure-code"
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 SCHEMA = "october.measure/v1"
 SKETCH_K = 256
 TASK_KINDS = ("bugfix", "feature", "restructure", "exploratory")
@@ -1355,6 +1355,9 @@ def stage_build(repo: Path, level: str, timeout: int, tests: dict, install: bool
 # --------------------------------------------------------------------------
 
 
+BLAME_HEADER_RX = re.compile(r"^([0-9a-f]{40}) \d+ \d+(?: \d+)?$")
+
+
 def stage_blame(repo: Path, cutoff: str, budget: int) -> dict:
     """Blame date of every line of first-party, non-test source at HEAD. Largest files go first. The share is
     reported only when every file was blamed; otherwise the result is marked partial with its line coverage."""
@@ -1373,6 +1376,7 @@ def stage_blame(repo: Path, cutoff: str, budget: int) -> dict:
     lines_total = sum(n for n, _ in files)
     t0 = time.time()
     blamed = after = done = failed = 0
+    by_file = {}
     budget_hit = False
     for _, rel in files:
         if time.time() - t0 > budget:
@@ -1384,6 +1388,16 @@ def stage_blame(repo: Path, cutoff: str, budget: int) -> dict:
             failed += 1
             continue
         times = [int(x) for x in re.findall(r"^author-time (\d+)$", raw, re.M)]
+        per_sha, cur = Counter(), None
+        for bl in raw.splitlines():
+            if bl.startswith("\t"):
+                if cur and bl.strip():
+                    per_sha[cur] += 1
+            else:
+                mm = BLAME_HEADER_RX.match(bl)
+                if mm:
+                    cur = mm.group(1)[:12]
+        by_file[rel] = dict(per_sha)
         blamed += len(times)
         after += sum(1 for t in times if t >= cutoff_ts)
         done += 1
@@ -1396,7 +1410,7 @@ def stage_blame(repo: Path, cutoff: str, budget: int) -> dict:
             "lines_written_since_cutoff": after,
             "share_written_since_cutoff": round(after / blamed, 3) if blamed and complete else None,
             "share_in_blamed_lines": round(after / blamed, 3) if blamed else None,
-            "complete": complete, "budget_seconds": budget, "cutoff": cutoff}
+            "complete": complete, "budget_seconds": budget, "cutoff": cutoff, "_by_file": by_file}
 
 
 # --------------------------------------------------------------------------
@@ -1581,6 +1595,323 @@ def stage_people(repo: Path, rev: list, pathspec: list, cutoff: str, cutoff_earl
     }
 
 
+# --------------------------------------------------------------------------
+# AI-authorship check and the three commit buckets (one more pass over the history)
+# --------------------------------------------------------------------------
+
+# Tool names, matched only inside AI-specific trailers (Assisted-by: ...) and whole "Generated with <tool>" marker lines.
+# Commit subjects and free text are never read for tool names, so an in-game "codex" or "copilot" never counts.
+AI_TOOL_RX = (r"(?:claude(?:[ -](?:code|opus|sonnet|haiku|\d)[\w .-]*)?|anthropic(?: claude)?|github copilot(?: \w+)?|"
+              r"copilot(?:[ -](?:chat|agent|workspace|swe-agent))?|cursor(?:[ -](?:agent|ai|composer))?|openai codex|"
+              r"codex(?:[ -](?:cli|agent|cloud))?|chatgpt(?: codex)?|gpt-?[345o][\w.-]*|gemini(?:[ -](?:cli|code assist|\d[\w.-]*))?|"
+              r"google jules|jules|devin(?: ai)?|aider|openhands|windsurf|codeium|sweep(?: ai)?|amazon q(?: developer)?|"
+              r"codewhisperer|tabnine|cline|roo code|kiro|junie|sourcegraph cody|replit agent|lovable|opencode|grok(?: code)?)")
+AI_TOOL_IN_RX = re.compile(r"(?<![\w-])" + AI_TOOL_RX + r"(?![\w-])", re.I)
+AI_MARKER_LINE_RX = re.compile(r"^\W{0,6}(?:generated|created|written|made|built|authored|co-?authored|assisted|produced)\s+"
+                               r"(?:with|by|using|via|in)\s+\[?" + AI_TOOL_RX + r"\]?(?:\s*\([^)\s]*\))?[\s.!]*$", re.I)
+TRAILER_RX = re.compile(r"^([A-Za-z][A-Za-z0-9-]{1,40}):\s*(.+?)\s*$")
+IDENTITY_TRAILERS = {"co-authored-by", "co-author", "signed-off-by", "reviewed-by", "committed-by", "helped-by"}
+AI_TRAILERS = {"assisted-by", "ai-assisted-by", "ai-assisted", "ai-generated", "generated-by", "generated-with", "made-with",
+               "created-with", "written-with", "ai-tool", "ai-tools", "ai-agent", "ai-model", "agent", "model", "x-ai-tool",
+               "x-ai-agent", "x-generated-by"}
+AI_STRICT_TRAILERS = {"agent", "model", "tool"}  # generic keys: the whole value must be a tool name
+AI_TOOL_FULL_RX = re.compile(r"^\[?" + AI_TOOL_RX + r"\]?(?:[ /@:-]v?\d[\w.-]*)?$", re.I)
+AI_YES_RX = re.compile(r"^(yes|true|y|1)$", re.I)
+AI_MARK_KINDS = ("coauthor_trailer", "ai_trailer", "generated_marker", "agent_author", "agent_committer")
+# AI tool config files: when each was first added to the measured history
+AI_CONFIG_KINDS = (
+    ("agents_md", r"(^|/)AGENTS\.md$"), ("claude_md", r"(^|/)CLAUDE(\.local)?\.md$"), ("claude_dir", r"(^|/)\.claude/"),
+    ("gemini_md", r"(^|/)GEMINI\.md$"), ("gemini_dir", r"(^|/)\.gemini/"), ("cursorrules", r"(^|/)\.cursorrules$"),
+    ("cursor_dir", r"(^|/)\.cursor/"), ("copilot_instructions", r"(^|/)\.github/(copilot-instructions\.md|instructions/|prompts/)"),
+    ("windsurfrules", r"(^|/)(\.windsurfrules$|\.windsurf/)"), ("clinerules", r"(^|/)(\.clinerules|\.roo/|\.roomodes$)"),
+    ("aider_conf", r"(^|/)\.aider[^/]*$"), ("codex_dir", r"(^|/)\.codex/"), ("junie_dir", r"(^|/)\.junie/"),
+    ("kiro_dir", r"(^|/)\.kiro/"),
+)
+AI_CONFIG_RX = [(k, re.compile(p)) for k, p in AI_CONFIG_KINDS]
+AI_CONFIG_GLOBS = [":(glob)**/AGENTS.md", ":(glob)**/CLAUDE.md", ":(glob)**/CLAUDE.local.md", ":(glob)**/.claude/**",
+                   ":(glob)**/GEMINI.md", ":(glob)**/.gemini/**", ":(glob)**/.cursorrules", ":(glob)**/.cursor/**",
+                   ":(glob)**/.github/copilot-instructions.md", ":(glob)**/.github/instructions/**", ":(glob)**/.github/prompts/**",
+                   ":(glob)**/.windsurfrules", ":(glob)**/.windsurf/**", ":(glob)**/.clinerules", ":(glob)**/.clinerules/**",
+                   ":(glob)**/.roo/**", ":(glob)**/.roomodes", ":(glob)**/.aider*", ":(glob)**/.codex/**", ":(glob)**/.junie/**",
+                   ":(glob)**/.kiro/**"]
+PACE_THRESHOLD = 25
+BUCKETS = ("pre_2025", "human_2025_26", "ai_assisted")
+VERDICTS = ("ai_marked", "high_pace", "high_pace_before_ai_tools", "no_ai_signal")
+
+
+def ai_marks(body: str) -> set:
+    """Explicit AI marks in a commit message body: identity trailers naming an AI tool or agent address, AI-specific
+    trailers naming a tool (or saying yes), and whole 'Generated with <tool>' marker lines. Nothing else is read."""
+    marks = set()
+    for line in (body or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        m = TRAILER_RX.match(s)
+        if m:
+            key, value = m.group(1).lower(), m.group(2)
+            if key in IDENTITY_TRAILERS and ai_trailer(value):
+                marks.add("coauthor_trailer")
+                continue
+            if ((key in AI_TRAILERS and (AI_TOOL_IN_RX.search(value) or (key.startswith("ai-") and AI_YES_RX.match(value))))
+                    or (key in AI_STRICT_TRAILERS and AI_TOOL_FULL_RX.match(value))):
+                marks.add("ai_trailer")
+                continue
+        if AI_MARKER_LINE_RX.match(s):
+            marks.add("generated_marker")
+    return marks
+
+
+def ai_config_kind(path: str) -> str | None:
+    for k, rx in AI_CONFIG_RX:
+        if rx.search(path):
+            return k
+    return None
+
+
+def pace_stats(counts: list) -> dict:
+    s = sorted(counts)
+    return {"person_days": len(s), "median_commits_per_person_day": pct(s, 0.5) if s else None,
+            "p90_commits_per_person_day": pct(s, 0.9) if s else None, "max_commits_per_person_day": s[-1] if s else None}
+
+
+def stage_ai(repo: Path, rev: list, pathspec: list, cutoff: str, cutoff_early: str, threshold: int = PACE_THRESHOLD) -> dict:
+    """Per commit: explicit AI marks, the author's person-day pace and the bucket. Per repo: counts, shares, pace
+    statistics, first signals, AI config files by first-added date, and a verdict per month and year."""
+    sep, rec = "\x1f", "\x1e"
+    raw = git(repo, "log", f"--format={rec}%H{sep}%P{sep}%ae{sep}%an{sep}%ce{sep}%cn{sep}%at{sep}%ct{sep}%ai{sep}%B",
+              *rev, *pathspec)
+    ts_of = lambda d: dt.datetime.strptime(d, "%Y-%m-%d").replace(tzinfo=dt.timezone.utc).timestamp()  # noqa: E731
+    c25, c22 = ts_of(cutoff), ts_of(cutoff_early)
+    parent = {}
+
+    def find(x):
+        while parent.setdefault(x, x) != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    commits = []  # (sha, ts, local day, person root or None, merge, bot, marks)
+    ident_root = {}
+    for block in raw.split(rec):
+        if not block.strip():
+            continue
+        f = block.split(sep, 9)
+        if len(f) < 10:
+            continue
+        sha, parents, email, name, cemail, cname, at, ct, local, body = f
+        ts = float(at or ct or 0)
+        marks = ai_marks(body)
+        if ai_identity(name, email):
+            marks.add("agent_author")
+        if ai_identity(cname, cemail):
+            marks.add("agent_committer")
+        bot = bool(BOT_RX.search(email) or BOT_RX.search(name))
+        person = None
+        if not bot and "agent_author" not in marks:
+            ident = (email.strip().lower(), name.strip())
+            if ident not in ident_root:
+                toks = identity_tokens(name, email, "") or [link_hash("email", ident[0] or ident[1].lower(), "")]
+                for t in toks[1:]:
+                    parent[find(toks[0])] = find(t)
+                ident_root[ident] = toks[0]
+            person = ident_root[ident]
+        day = local[:10] if re.match(r"^\d{4}-\d{2}-\d{2}", local or "") else iso_day(ts)
+        commits.append((sha, ts, day, person, len(parents.split()) > 1, bot, marks))
+    # pace: non-merge commits per merged person per local day
+    pday = Counter()
+    for sha, ts, day, person, merge, bot, marks in commits:
+        if person is not None and not merge:
+            pday[(find(person), day)] += 1
+    high_days = {k for k, n in pday.items() if n > threshold}
+    month_counts, month_high = defaultdict(list), Counter()
+    for (p, day), n in pday.items():
+        month_counts[day[:7]].append(n)
+        month_high[day[:7]] += (p, day) in high_days
+    buckets = {b: Counter() for b in BUCKETS}
+    by_sha = {}
+    per_month = defaultdict(Counter)
+    kinds = Counter()
+    first = {"ai_mark": None, "high_pace_day": None}
+    n = marked_n = high_n = high_only_n = 0
+    for sha, ts, day, person, merge, bot, marks in commits:
+        n += 1
+        high = person is not None and (find(person), day) in high_days
+        marked = bool(marks)
+        kinds.update(marks)
+        marked_n += marked
+        high_n += high
+        high_only_n += high and not marked
+        if marked and (first["ai_mark"] is None or day < first["ai_mark"]):
+            first["ai_mark"] = day
+        if high and ts >= c22 and (first["high_pace_day"] is None or day < first["high_pace_day"]):
+            first["high_pace_day"] = day
+        b = "pre_2025" if ts < c25 else ("ai_assisted" if marked or high else "human_2025_26")
+        by_sha[sha[:12]] = b[0]  # p, h, a
+        bc = buckets[b]
+        bc["commits"] += 1
+        bc["ai_marked"] += marked
+        bc["high_pace_only"] += high and not marked
+        bc["bot"] += bot
+        bc["pre_chatgpt"] += ts < c22
+        mo = per_month[day[:7]]
+        mo["commits"] += 1
+        mo["explicit_ai_commits"] += marked
+        mo["high_pace_commits"] += high
+        mo["high_pace_only_commits"] += high and not marked
+        mo["pre_chatgpt"] += ts < c22
+    # AI tool config files: first added
+    cfg = {}
+    try:
+        raw_cfg = git(repo, "log", "--diff-filter=A", "--name-only", "--no-renames", f"--format={rec}%at", *rev, "--", *AI_CONFIG_GLOBS)
+    except RuntimeError:
+        raw_cfg = ""
+    for block in raw_cfg.split(rec):
+        lines = [x for x in block.splitlines() if x.strip()]
+        if not lines or not lines[0].strip().isdigit():
+            continue
+        day = iso_day(float(lines[0]))
+        for p in lines[1:]:
+            k = ai_config_kind(p.strip())
+            if not k:
+                continue
+            e = cfg.setdefault(k, {"first_added": day, "files_added": 0})
+            e["first_added"] = min(e["first_added"], day)
+            e["files_added"] += 1
+    first_cfg = min((e["first_added"] for e in cfg.values()), default=None)
+
+    def verdict(m: dict, month: str | None) -> str:
+        if m.get("explicit_ai_commits"):
+            return "ai_marked"
+        if m.get("high_pace_commits"):
+            return "high_pace_before_ai_tools" if month and month < cutoff_early[:7] else "high_pace"
+        return "no_ai_signal"
+
+    def period(m: Counter, counts: list, highs: int, key: str | None) -> dict:
+        v = verdict(m, key)
+        return dict({"commits": m["commits"], "explicit_ai_commits": m["explicit_ai_commits"],
+                     "high_pace_commits": m["high_pace_commits"], "high_pace_only_commits": m["high_pace_only_commits"],
+                     "high_pace_person_days": highs}, **pace_stats(counts), verdict=v,
+                    label={"ai_marked": "verified", "no_ai_signal": "estimated"}.get(v, "estimated"))
+
+    by_month = {mo: period(per_month[mo], month_counts.get(mo, []), month_high.get(mo, 0), mo) for mo in sorted(per_month)}
+    years = defaultdict(lambda: (Counter(), [], 0))
+    by_year = {}
+    for mo in sorted(per_month):
+        y = mo[:4]
+        c, lst, hd = years[y]
+        c.update(per_month[mo])
+        years[y] = (c, lst + month_counts.get(mo, []), hd + month_high.get(mo, 0))
+    for y, (c, lst, hd) in sorted(years.items()):
+        by_year[y] = period(c, lst, hd, y + "-12")
+    share = lambda x: round(x / n, 3) if n else None  # noqa: E731
+    signals = [d for d in (first["ai_mark"], first_cfg) if d]
+    overall = Counter(commits=n, explicit_ai_commits=marked_n, high_pace_commits=high_n, high_pace_only_commits=high_only_n)
+    v_all = verdict(overall, None)
+    return {
+        "commits": n, "explicit_ai_commits": marked_n, "explicit_ai_share": share(marked_n),
+        "high_pace_commits": high_n, "high_pace_share": share(high_n),
+        "high_pace_only_commits": high_only_n, "high_pace_only_share": share(high_only_n),
+        "marks_by_kind": {k: kinds.get(k, 0) for k in AI_MARK_KINDS},
+        "pace": dict(pace_stats(list(pday.values())), threshold=threshold, high_pace_person_days=len(high_days),
+                     people=len({p for p, _ in pday})),
+        "first_ai_mark": first["ai_mark"], "first_config_file": first_cfg, "first_high_pace_day": first["high_pace_day"],
+        "first_signal": min(signals) if signals else None,
+        "config_files": dict(sorted(cfg.items())),
+        "verdict": v_all, "by_year": by_year, "by_month": by_month,
+        "_buckets": {b: dict(c) for b, c in buckets.items()},
+        "_by_sha": by_sha,
+        "_dates": sorted((ts, by_sha[sha[:12]], bot) for sha, ts, day, person, merge, bot, marks in commits),
+    }
+
+
+def bucket_block(ai: dict | None, cutoff: str, cutoff_early: str, ai_from: str | None, total_commits) -> dict:
+    """The three buckets: every commit in exactly one. pre_2025 = before the cutoff; ai_assisted = from the cutoff on,
+    with an explicit AI mark or in a high-pace person-day; human_2025_26 = the rest from the cutoff on."""
+    if not ai:
+        return {"cutoff": cutoff, "cutoff_early": cutoff_early, "status": "not_run", "total": None,
+                **{b: None for b in BUCKETS}, "ai_from": ai_from, "likely_ai_assisted_after_ai_from": None,
+                "label": "unknown", "method": "no complete history (folder without git, empty or shallow clone)"}
+    n = ai["commits"]
+    out = {"cutoff": cutoff, "cutoff_early": cutoff_early, "status": "counted", "total": n}
+    for b in BUCKETS:
+        c = ai["_buckets"].get(b) or {}
+        e = {"commits": c.get("commits", 0), "share": round(c.get("commits", 0) / n, 3) if n else None,
+             "bot_commits": c.get("bot", 0)}
+        if b == "pre_2025":
+            e.update(pre_chatgpt=c.get("pre_chatgpt", 0), ai_marked=c.get("ai_marked", 0), label="verified",
+                     method=f"author date before {cutoff}; AI-marked commits before it are counted here and shown as ai_marked")
+        elif b == "ai_assisted":
+            e.update(ai_marked=c.get("ai_marked", 0), high_pace_only=c.get("high_pace_only", 0),
+                     label="estimated" if c.get("high_pace_only") else "verified",
+                     method=f"from {cutoff}: an explicit AI mark (verified) or a person-day above the pace threshold (estimated)")
+        else:
+            e.update(label="estimated", method=f"from {cutoff}, no explicit AI mark and normal pace; tools that leave no "
+                                               "trace are invisible, so this is an upper bound on human-only work")
+        out[b] = e
+    assert sum(out[b]["commits"] for b in BUCKETS) == n
+    out["ai_from"] = ai_from
+    if ai_from:
+        t0 = dt.datetime.strptime(ai_from, "%Y-%m-%d").replace(tzinfo=dt.timezone.utc).timestamp()
+        after = [(b, bot) for ts, b, bot in ai["_dates"] if ts >= t0 and not bot]
+        out["likely_ai_assisted_after_ai_from"] = {
+            "commits": len(after), "of_which_pre_2025": sum(1 for b, _ in after if b == "p"),
+            "of_which_human_2025_26": sum(1 for b, _ in after if b == "h"),
+            "of_which_ai_assisted": sum(1 for b, _ in after if b == "a"), "label": "self_reported",
+            "method": f"non-bot commits on or after {ai_from}, the date the owner states the team began using AI heavily; "
+                      "the verified buckets above are unchanged"}
+    else:
+        out["likely_ai_assisted_after_ai_from"] = None
+    out["label"] = "estimated" if n else "verified"
+    out["method"] = "every commit of the measured history in exactly one bucket, so a repo that straddles the cutoff splits per commit"
+    return out
+
+
+def blame_shas(repo: Path, paths: list, budget: float) -> tuple:
+    """Non-blank lines per last-writing commit (first 12 hex) for each file, within a time budget."""
+    out, t0, hit = {}, time.time(), False
+    for rel in paths:
+        if time.time() - t0 > budget:
+            hit = True
+            break
+        try:
+            raw = git(repo, "blame", "--line-porcelain", "-w", "HEAD", "--", rel, timeout=max(5, int(budget - (time.time() - t0))))
+        except (RuntimeError, subprocess.TimeoutExpired):
+            continue
+        per_sha, cur = Counter(), None
+        for bl in raw.splitlines():
+            if bl.startswith("\t"):
+                if cur and bl.strip():
+                    per_sha[cur] += 1
+            else:
+                mm = BLAME_HEADER_RX.match(bl)
+                if mm:
+                    cur = mm.group(1)[:12]
+        out[rel] = dict(per_sha)
+    return out, not hit and len(out) == len(paths)
+
+
+def own_lines_by_bucket(blame: dict | None, by_sha: dict, own_paths: set) -> dict | None:
+    """Own lines of code by the bucket of the commit that last wrote them (git blame), where code age exists."""
+    if not blame or not blame.get("_by_file"):
+        return None
+    counts = Counter()
+    for path, shas in blame["_by_file"].items():
+        if path not in own_paths:
+            continue
+        for sha, k in shas.items():
+            counts[{"p": "pre_2025", "h": "human_2025_26", "a": "ai_assisted"}.get(by_sha.get(sha[:12]), "outside_measured_history")] += k
+    tot = sum(counts.values())
+    complete = blame.get("complete") and own_paths <= set(blame["_by_file"])
+    return {"lines_blamed": tot, **{b: counts.get(b, 0) for b in BUCKETS},
+            "outside_measured_history": counts.get("outside_measured_history", 0),
+            "shares": {b: round(counts.get(b, 0) / tot, 3) if tot else None for b in BUCKETS},
+            "status": "complete" if complete else "partial",
+            "label": "verified" if complete else "estimated",
+            "method": "git blame of own-code files at HEAD (non-blank lines; engine modifications not included), each line in "
+                      "the bucket of the commit that last changed it" + ("" if complete else "; blame did not cover every own file")}
+
+
 CREDENTIAL_NAME_RX = re.compile(r"(^|/)(\.env(\.[a-z]+)?|id_rsa[^/]*|id_ed25519[^/]*|[^/]*\.(pem|key|p12|pfx|keystore|jks|ppk)|"
                                 r"[^/]*credentials[^/]*\.json|service[-_]?account[^/]*\.json)$", re.I)
 CREDENTIAL_OK_RX = re.compile(r"\.(example|sample|template|dist)$|\.pub$", re.I)
@@ -1680,6 +2011,30 @@ def labels_for(doc: dict, simple: bool) -> dict:
     pf = doc.get("perforce") or {}
     if pf.get("status") == "counted":
         put("perforce.submitted_changes", "verified", None, "submitted changelists on the given depot paths")
+    if oc.get("loc_total_tree") is not None:
+        put("own_code.loc_total_tree", "verified", None, "every code file in the checked-out tree, engine, SDK and vendored code included")
+        put("own_code.removed_loc_total", "verified", None, "lines removed from the tree total by the own-code rules, per reason in own_code.excluded")
+    else:
+        put("own_code.loc_total_tree", "unknown", "not run in simple mode")
+    em = oc.get("own_engine_modifications") or {}
+    put("own_code.own_engine_modifications", em.get("label", "unknown"), em.get("method") if em.get("label") != "verified" else None,
+        em.get("method") if em.get("label") == "verified" else None)
+    ai = doc.get("ai_check") or {}
+    if ai.get("status") == "counted":
+        put("ai_check.explicit_ai_commits", "verified", None, "commit trailers, agent accounts and marker lines of the measured history")
+        put("ai_check.high_pace_commits", "estimated", "commits in person-days above the pace threshold; a pace signal, not proof")
+        put("ai_check.first_signal", "verified", None, "first explicit AI mark or AI tool config file added")
+    else:
+        for f_ in ("ai_check.explicit_ai_commits", "ai_check.high_pace_commits", "ai_check.first_signal"):
+            put(f_, "unknown", ai.get("method") or "not run")
+    cb = doc.get("commit_buckets") or {}
+    for b_ in BUCKETS:
+        e = cb.get(b_)
+        put(f"commit_buckets.{b_}", e["label"] if e else "unknown", e["method"] if e else cb.get("method"))
+    if cb.get("likely_ai_assisted_after_ai_from"):
+        put("commit_buckets.likely_ai_assisted_after_ai_from", "self_reported", cb["likely_ai_assisted_after_ai_from"]["method"])
+    ol = cb.get("own_lines")
+    put("commit_buckets.own_lines", ol["label"] if ol else "unknown", ol["method"] if ol else "needs the code-age lane (git blame) in full mode")
     return L
 
 
@@ -1822,7 +2177,352 @@ def run_blueprints(repo: Path, roots: list, timeout: int = 1800) -> tuple:
 SCRIPT_DIR_BP = Path(__file__).resolve().parent
 
 
-def stage_own_code(repo: Path, studio: list, settle: dict, bp: bool = True) -> dict:
+# --------------------------------------------------------------------------
+# engine sources, forks and modifications; Cocos projects
+# --------------------------------------------------------------------------
+
+COCOS_CACHE_DIRS = {"library", "temp", "local", "build", "profiles"}  # Cocos Creator caches and build output (lowercase)
+COCOS_ENGINE_DIRS = ("engine", "engine-native", "cocos2d-x", "frameworks/cocos2d-x", "native")
+COCOS_BUNDLED_RX = re.compile(r"(^|/)(cocos2d-js(-min)?\.js|cocos2d-jsb(-min)?\.js|cocos2d-x/|cocos-js/|jsb-adapter/|jsb-default/|"
+                              r"jsb-link/|creator\.d\.ts$|cc\.d\.ts$)", re.I)
+ENGINE_FOLDER_VOCAB = {"Engine", "engine", "engine-native", "cocos2d-x", "native", "godot"}
+VERSION_RX = re.compile(r"^\d+(\.\d+){0,3}$")
+UE_INSTALL_DIRS = ("/Users/Shared/Epic Games/UE_{v}", "C:/Program Files/Epic Games/UE_{v}", "D:/Program Files/Epic Games/UE_{v}")
+ENGINE_IMPORT_FILES = 200  # a commit touching this many engine files (or 20% of them, 50 at least) is an import or an upgrade
+
+
+def read_json(path: Path):
+    try:
+        return json.loads(path.read_text("utf-8-sig", "replace"))
+    except (OSError, ValueError):
+        return None
+
+
+def clean_version(v) -> str | None:
+    v = str(v or "").strip().lstrip("v")
+    m = re.match(r"^(\d+(?:\.\d+){0,3})", v)
+    return m.group(1) if m and VERSION_RX.match(m.group(1)) else None
+
+
+def cocos_roots(repo: Path, names: list) -> dict:
+    """Cocos project roots -> creator/engine version: Creator 2.x project.json, Creator 3.x package.json 'creator',
+    cocos2d-x .cocos-project.json."""
+    out = {}
+    for p in names:
+        base = p.rsplit("/", 1)[-1]
+        parent = p.rsplit("/", 1)[0] if "/" in p else ""
+        if base == "project.json":
+            d = read_json(repo / p)
+            if isinstance(d, dict) and "cocos" in str(d.get("engine", "")).lower():
+                out[parent] = clean_version(d.get("version"))
+        elif base == "package.json":
+            d = read_json(repo / p)
+            if isinstance(d, dict) and isinstance(d.get("creator"), dict):
+                out[parent] = clean_version(d["creator"].get("version"))
+        elif base in (".cocos-project.json", "cocos-project.json"):
+            d = read_json(repo / p)
+            out[parent] = clean_version((d or {}).get("engine_version")) if isinstance(d, dict) else None
+    return out
+
+
+def under(p: str, root: str) -> bool:
+    return not root or p == root or p.startswith(root + "/")
+
+
+def rel_to(p: str, root: str) -> str:
+    return p[len(root) + 1:] if root else p
+
+
+def cocos_reason(p: str, croots: dict) -> str | None:
+    """build_output_or_cache for a Cocos project's lowercase caches; engine_source for its engine copies."""
+    for r in croots:
+        if not under(p, r):
+            continue
+        rel = rel_to(p, r)
+        first = rel.split("/", 1)[0]
+        if first in COCOS_CACHE_DIRS and "/" in rel:
+            return "build_output_or_cache"
+        if any(rel.startswith(d + "/") for d in COCOS_ENGINE_DIRS):
+            return "engine_source"
+    if COCOS_BUNDLED_RX.search(p):
+        return "engine_source"
+    return None
+
+
+def engine_roots(repo: Path, names: list, croots: dict) -> list:
+    """Engine sources in the tree: Unreal Engine folders, embedded Unity packages (com.unity.*), Cocos engine copies,
+    Godot source. Each: root (private), kind, folder name (fixed vocabulary), upstream version and its source."""
+    roots = {}
+    nameset = set(names)
+    for p in names:
+        if p.endswith("Engine/Build/Build.version") and (p == "Engine/Build/Build.version" or p.endswith("/Engine/Build/Build.version")):
+            r = p[: -len("/Build/Build.version")]
+            d = read_json(repo / p) or {}
+            ver = ".".join(str(d[k]) for k in ("MajorVersion", "MinorVersion", "PatchVersion") if isinstance(d.get(k), int)) or None
+            roots[r] = {"kind": "unreal_engine", "upstream_version": clean_version(ver), "version_source": "build_version" if ver else None}
+        if "/Source/Runtime/" in p:
+            r = p.split("/Source/Runtime/")[0]
+            if r.rsplit("/", 1)[-1] == "Engine" and r not in roots:
+                roots[r] = {"kind": "unreal_engine", "upstream_version": None, "version_source": None}
+        m = re.match(r"^((?:.*/)?Packages/(com\.unity\.[^/]+))/package\.json$", p)
+        if m:
+            d = read_json(repo / p) or {}
+            roots[m.group(1)] = {"kind": "unity_package", "upstream_version": clean_version(d.get("version")),
+                                 "version_source": "package_json" if d.get("version") else None, "_package": m.group(2)}
+        if p.endswith("SConstruct"):
+            r = p.rsplit("/", 1)[0] if "/" in p else ""
+            pre = (r + "/") if r else ""
+            if pre + "version.py" in nameset and any(x.startswith(pre + "core/") for x in names):
+                txt = read_text(repo / (pre + "version.py")) or ""
+                parts = [re.search(rf"^{k}\s*=\s*(\d+)", txt, re.M) for k in ("major", "minor", "patch")]
+                ver = ".".join(x.group(1) for x in parts if x) or None
+                roots[r] = {"kind": "godot_engine", "upstream_version": clean_version(ver), "version_source": "version_py" if ver else None}
+    for cr, cver in croots.items():
+        pre = (cr + "/") if cr else ""
+        for d in COCOS_ENGINE_DIRS:
+            if any(x.startswith(pre + d + "/") for x in names) and (pre + d) not in roots:
+                ver, src = None, None
+                pj = read_json(repo / (pre + d) / "package.json")
+                if isinstance(pj, dict) and pj.get("version"):
+                    ver, src = clean_version(pj.get("version")), "package_json"
+                txt = read_text(repo / (pre + d) / "cocos" / "cocos2d.cpp") or ""
+                mm = re.search(r"cocos2d-x[- ]?(\d+(?:\.\d+)+)", txt)
+                if mm:
+                    ver, src = clean_version(mm.group(1)), "version_file"
+                if not ver and cver:
+                    ver, src = cver, "project_file"
+                roots[pre + d] = {"kind": "cocos_native" if d == "native" else "cocos_engine", "upstream_version": ver, "version_source": src}
+    for p in names:  # a cocos2d-x copy outside a detected Cocos project
+        if "cocos2d-x/" in p and "/cocos/" in p:
+            r = p.split("cocos2d-x/")[0] + "cocos2d-x"
+            if r not in roots:
+                txt = read_text(repo / r / "cocos" / "cocos2d.cpp") or ""
+                mm = re.search(r"cocos2d-x[- ]?(\d+(?:\.\d+)+)", txt)
+                roots[r] = {"kind": "cocos_engine", "upstream_version": clean_version(mm.group(1)) if mm else None,
+                            "version_source": "version_file" if mm else None}
+    final = sorted(r for r in roots if not any(o != r and under(r, o) for o in roots))  # nested roots: the outermost
+    out = []
+    for r in final:
+        e = dict(roots[r], root=r)
+        leaf = r.rsplit("/", 1)[-1] if r else ""
+        e["folder"] = leaf if leaf in ENGINE_FOLDER_VOCAB else ("repository_root" if not r else
+                                                                 "unity_package" if e["kind"] == "unity_package" else "other")
+        out.append(e)
+    return out
+
+
+def uproject_associations(repo: Path, names: list) -> dict:
+    """EngineAssociation of each .uproject: a launcher version, a registered source build (GUID), empty (engine in the
+    tree or unset) or a custom build name (counted, never named)."""
+    out = Counter()
+    versions = set()
+    for p in names:
+        if p.lower().endswith(".uproject"):
+            d = read_json(repo / p) or {}
+            a = str(d.get("EngineAssociation", "") or "").strip()
+            if not a:
+                out["empty_or_in_tree"] += 1
+            elif VERSION_RX.match(a):
+                out["launcher_version"] += 1
+                versions.add(a)
+            elif re.match(r"^\{?[0-9A-Fa-f-]{32,38}\}?$", a):
+                out["source_build_registered"] += 1
+            else:
+                out["custom_build_name"] += 1
+    return {"projects": sum(out.values()), **{k: out.get(k, 0) for k in ("launcher_version", "source_build_registered",
+                                                                        "custom_build_name", "empty_or_in_tree")},
+            "launcher_versions": sorted(versions)}
+
+
+def parse_unified_added(stream, keep, strip_prefix: str = "") -> tuple:
+    """From `git diff -U0` output: non-blank added lines per (repo-relative) path, and the set of new files."""
+    added, new_files, cur, from_null = Counter(), set(), None, False
+    for raw in stream:
+        line = raw.rstrip("\n")
+        if line.startswith("--- "):
+            from_null = line[4:].strip() == "/dev/null"
+            continue
+        if line.startswith("+++ "):
+            t = line[4:].strip().strip('"')
+            cur = None
+            if t != "/dev/null":
+                t = t[2:] if t.startswith("b/") else t
+                t = os.path.normpath(t).replace(os.sep, "/")
+                if strip_prefix and t.startswith(strip_prefix):
+                    t = t[len(strip_prefix):]
+                cur = t if t in keep else None
+                if cur and from_null:
+                    new_files.add(cur)
+            continue
+        if cur and line.startswith("+") and line[1:].strip():
+            added[cur] += 1
+    return added, new_files
+
+
+def diff_against(repo: Path, args: list, keep: set, strip_prefix: str = "", timeout: int = 7200) -> tuple:
+    try:
+        proc = subprocess.Popen(["git", "-c", "core.quotePath=false", *args], cwd=str(repo), stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, env=GIT_ENV, text=True, encoding="utf-8", errors="replace")
+    except OSError:
+        return None, None
+    added, new_files = parse_unified_added(proc.stdout, keep, strip_prefix)
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        return None, None
+    return (added, new_files) if proc.returncode in (0, 1) else (None, None)
+
+
+def pick_baseline(root: str, rows: list, baselines: list) -> Path | None:
+    """The supplied baseline folder whose layout matches this engine root best (at least 30% of a sample)."""
+    rels = [rel_to(r[0], root) for r in rows][:400]
+    best, score = None, 0.0
+    for b in baselines:
+        for cand in ([b, b / Path(root).name] if root else [b]):
+            if not cand.is_dir() or not rels:
+                continue
+            hit = sum(1 for x in rels if (cand / x).exists()) / len(rels)
+            if hit > score:
+                best, score = cand, hit
+    return best if score >= 0.3 else None
+
+
+def local_baseline(repo: Path, e: dict) -> tuple:
+    """A pristine copy already on this machine: Unity's package cache for an embedded package, or an installed Unreal
+    Engine of the same version."""
+    v = e.get("upstream_version")
+    if e["kind"] == "unity_package" and v:
+        proj = e["root"].rsplit("/Packages/", 1)[0] if "/Packages/" in e["root"] else ""
+        cache = repo / proj / "Library" / "PackageCache"
+        for c in sorted(cache.glob(e.get("_package", "") + "@*")) if cache.is_dir() else []:
+            if clean_version((read_json(c / "package.json") or {}).get("version")) == v:
+                return c, "package_cache", "verified"
+    if e["kind"] == "unreal_engine" and v:
+        mm = ".".join(v.split(".")[:2])
+        for t in UE_INSTALL_DIRS:
+            c = Path(t.format(v=mm)) / "Engine"
+            if c.is_dir():
+                return c, "local_install", "estimated"
+    return None, None, None
+
+
+def upstream_tag(repo: Path, version: str | None) -> str | None:
+    if not version:
+        return None
+    try:
+        tags = [t for t in git(repo, "tag", "--list").splitlines() if t.strip()]
+    except RuntimeError:
+        return None
+    rx = re.compile(r"(?<![\d.])" + re.escape(version) + r"(?![\d.])")
+    for t in sorted(tags, key=len):
+        if rx.search(t):
+            try:
+                git(repo, "merge-base", "--is-ancestor", t, "HEAD")
+                return t
+            except RuntimeError:
+                continue
+    return None
+
+
+def history_mods(repo: Path, root: str, keep: set, n_files: int) -> tuple:
+    """Estimate without a baseline: non-blank lines added by commits after the engine import, on files still in the tree.
+    The first commit touching the folder, and any commit touching 200+ engine files (or 20% of them, 50 at least),
+    count as imports or upgrades."""
+    try:
+        raw = git(repo, "log", "--reverse", "--no-renames", "--relative", "--numstat", "--format=\x1e%H", "HEAD", "--", root or ".")
+    except RuntimeError:
+        return None, None, None
+    blocks = [b for b in raw.split("\x1e") if b.strip()]
+    if not blocks:
+        return None, None, None
+    limit = min(ENGINE_IMPORT_FILES, max(50, int(0.2 * n_files)))
+    studio, imports = [], 0
+    for i, b in enumerate(blocks):
+        lines = b.splitlines()
+        rows = [ln for ln in lines[1:] if ln.count("\t") >= 2]
+        if i == 0 or len(rows) >= limit:
+            imports += 1
+        elif any(ln.split("\t", 2)[2] in keep for ln in rows):
+            studio.append(lines[0].strip())
+    added = Counter()
+    for k in range(0, len(studio), 200):
+        part, _ = diff_against(repo, ["show", "-U0", "--no-color", "--no-renames", "--relative", "--format=", *studio[k:k + 200],
+                                      "--", root or "."], keep)
+        if part is None:
+            return None, None, None
+        added.update(part)
+    return added, imports, len(studio)
+
+
+def engine_modifications(repo: Path, roots: list, rows: list, baselines: list, has_history: bool) -> tuple:
+    """Changed and added lines in engine sources versus a pristine upstream copy (verified), or the lines studio commits
+    added after the engine import (estimated). Untouched engine source never counts. Returns (public, per-path, private)."""
+    per_path, public, private = {}, [], []
+    for e in roots:
+        er = [r for r in rows if under(r[0], e["root"]) and r[3] == "engine_source"]
+        keep = {r[0]: r[2] for r in er}
+        loc = sum(keep.values())
+        files = len(keep)
+        mods, how, label, method, baseline = None, "none", "unknown", None, None
+        base = pick_baseline(e["root"], er, baselines) if baselines else None
+        src = "provided" if base else None
+        if not base:
+            base, src, _lab = local_baseline(repo, e)
+        stat = {"files_changed": None, "files_added": None, "files_touched": None, "files_touched_loc": None}
+        if base:
+            our = e["root"] or "."
+            added, new_files = diff_against(repo, ["diff", "--no-index", "-U0", "--no-color", "--ignore-cr-at-eol", str(base), our],
+                                            set(keep))
+            if added is not None:
+                mods = {p: min(n, keep[p]) for p, n in added.items()}
+                stat.update(files_changed=len([p for p in mods if p not in new_files]), files_added=len(new_files))
+                how = src
+                label = "verified" if src in ("provided", "package_cache") else "estimated"
+                method = ("changed and added non-blank lines versus the pristine upstream copy supplied with --engine-baseline"
+                          if src == "provided" else "changed and added non-blank lines versus Unity's cached copy of the same "
+                          "package version" if src == "package_cache" else "changed and added non-blank lines versus an installed "
+                          "engine of the same version; files an installed build lacks count as added, so this is an upper bound")
+                baseline = str(base)
+        if mods is None and has_history:
+            tag = upstream_tag(repo, e.get("upstream_version"))
+            if tag:
+                added, new_files = diff_against(repo, ["diff", "-U0", "--relative", "--no-color", "--no-renames", "--ignore-cr-at-eol", tag,
+                                                       "HEAD", "--", e["root"] or "."], set(keep))
+                if added is not None:
+                    mods = {p: min(n, keep[p]) for p, n in added.items()}
+                    stat.update(files_changed=len([p for p in mods if p not in new_files]), files_added=len(new_files))
+                    how, label, baseline = "upstream_tag", "verified", "tag"
+                    method = "changed and added non-blank lines versus the upstream release tag of the same version in this history"
+            if mods is None:
+                added, imports, studio_commits = history_mods(repo, e["root"], set(keep), files)
+                if added is not None:
+                    mods = {p: min(n, keep[p]) for p, n in added.items() if n}
+                    stat.update(files_touched=len(mods), files_touched_loc=sum(keep[p] for p in mods),
+                                import_commits=imports, studio_commits=studio_commits)
+                    how, label = "history", "estimated"
+                    method = ("no pristine upstream copy: lines added by studio commits after the engine import (the first "
+                              f"commit, and commits touching {ENGINE_IMPORT_FILES}+ engine files, or 20% of them and at least 50, count as imports "
+                              "or upgrades), capped at each file's current lines, on files still in the tree")
+        if mods is None:
+            method = ("no pristine upstream copy and no history: engine folder listed with its size only; pass "
+                      "--engine-baseline PATH to count modifications")
+        m_loc = sum(mods.values()) if mods is not None else None
+        for p, n in (mods or {}).items():
+            if n:
+                per_path[p] = n
+        public.append({"kind": e["kind"], "folder": e["folder"], "upstream_version": e.get("upstream_version"),
+                       "version_source": e.get("version_source"), "files": files, "loc": loc, "baseline": how,
+                       "modified_loc": m_loc, "modified_files": len([1 for n in (mods or {}).values() if n]) if mods is not None else None,
+                       **stat, "label": label, "method": method})
+        private.append({"root": e["root"] or "(repository root)", "kind": e["kind"], "upstream_version": e.get("upstream_version"),
+                        "files": files, "loc": loc, "baseline": how, "baseline_path": baseline, "modified_loc": m_loc,
+                        "top_modified_files": sorted(((p, n) for p, n in (mods or {}).items() if n), key=lambda x: -x[1])[:50]})
+    return public, per_path, private
+
+
+def stage_own_code(repo: Path, studio: list, settle: dict, bp: bool = True, baselines: list | None = None,
+                   has_history: bool = False) -> dict:
     """Own lines of code under the section 8 rules: non-blank lines including comments, after the exclusions, each
     distinct file content once. Returns public counts plus a private settling list (names, kept out of measure.json)."""
     files = list_files(repo)
@@ -1830,6 +2530,8 @@ def stage_own_code(repo: Path, studio: list, settle: dict, bp: bool = True) -> d
     roots = unreal_roots(names)
     plugins = read_uplugins(repo, names)
     engine_fork = any(p.startswith("Engine/Build/Build.version") or p == "Engine/Build/Build.version" for p in names)
+    croots = cocos_roots(repo, names)
+    eroots = engine_roots(repo, names, croots)
     file_settle = settle.get("files") or {}
     rows = []  # (path, lang, loc, reason, holder, blob)
     holders = Counter()
@@ -1840,9 +2542,11 @@ def stage_own_code(repo: Path, studio: list, settle: dict, bp: bool = True) -> d
             continue
         parts = p.split("/")
         reason = holder = None
-        if any(x in OWN_SKIP_DIRS for x in parts[:-1]):
+        cr = cocos_reason(p, croots)
+        if any(x in OWN_SKIP_DIRS for x in parts[:-1]) or cr == "build_output_or_cache":
             reason = "build_output_or_cache"
-        elif parts[0] == "Engine" and (engine_fork or len(parts) > 2) or "/Engine/Source/" in "/" + p:
+        elif (parts[0] == "Engine" and (engine_fork or len(parts) > 2) or "/Engine/Source/" in "/" + p or cr == "engine_source"
+              or any(under(p, e["root"]) for e in eroots)):
             reason = "engine_source"
         elif GENERATED_OWN_RX.search(p) or vendor_kind(p) == "generated":
             reason = "generated"
@@ -1907,15 +2611,38 @@ def stage_own_code(repo: Path, studio: list, settle: dict, bp: bool = True) -> d
                 r[3] = "duplicate_content"
             seen.add(r[5])
     own = [r for r in rows if r[3] is None]
+    # engine modifications count as own code; untouched engine source never does
+    eng_public, eng_mods, eng_private = engine_modifications(repo, eroots, rows, baselines or [], has_history)
     by_lang = Counter()
     for r in own:
         by_lang[r[1]] += r[2]
     excluded = {}
+    eng_seen = set()
     for r in rows:
         if r[3]:
             e = excluded.setdefault(r[3], {"files": 0, "loc": 0})
             e["files"] += 1
             e["loc"] += r[2]
+            m_ = eng_mods.get(r[0]) if r[3] == "engine_source" else None
+            if m_:
+                e["loc"] -= m_
+                if r[5] not in eng_seen:  # each distinct engine file content once
+                    eng_seen.add(r[5])
+                    by_lang[r[1]] += m_
+                else:
+                    e["loc"] += m_
+                    eng_mods[r[0]] = 0
+    eng_mods = {k: v for k, v in eng_mods.items() if v}
+    mod_loc = sum(eng_mods.values())
+    known = [x for x in eng_public if x["modified_loc"] is not None]
+    if not eng_public:
+        eng_label, eng_method = "not_applicable", "no engine source in the tree"
+    elif len(known) < len(eng_public):
+        eng_label, eng_method = "unknown" if not known else "estimated", "modifications of some engine folders could not be counted"
+    elif all(x["label"] == "verified" for x in eng_public):
+        eng_label, eng_method = "verified", "changed and added lines versus a pristine upstream copy"
+    else:
+        eng_label, eng_method = "estimated", "; ".join(sorted({x["method"] for x in eng_public if x["label"] != "verified"}))
     # content folders, assets own/excluded, Blueprints per group
     folders = defaultdict(lambda: {"files": 0})
     assets_own = assets_excluded = 0
@@ -1929,6 +2656,7 @@ def stage_own_code(repo: Path, studio: list, settle: dict, bp: bool = True) -> d
             folders[cf]["files"] += 1
         pl = plugin_of(p)
         excl = (any(x in TEMPLATE_DIRS for x in parts[:-1]) or ASSET_STORE_RX.search(p) or parts[0] == "Engine"
+                or cocos_reason(p, croots) or any(under(p, e["root"]) for e in eroots)
                 or any(x in OWN_VENDOR_DIRS for x in parts[:-1])
                 or (pl in plugins and plugin_class(plugins[pl], studio, settle, pl) != "own")
                 or (cf is not None and content_class(cf, settle) in ("template", "bought")))
@@ -1974,13 +2702,20 @@ def stage_own_code(repo: Path, studio: list, settle: dict, bp: bool = True) -> d
         "foreign_copyright_files": [{"path": r[0], "holder": r[4], "loc": r[2]} for r in rows if r[3] == "foreign_copyright"],
         "non_cpp_code_in_unreal": [{"top_folder": k[0], "language": k[1], "loc": v} for k, v in sorted(non_cpp.items())],
         "presumed_studio_holder": presumed,
+        "engine_folders": eng_private,
     }
     unsettled = {"content_folders": cf_classes.get("unsettled", 0),
                  "plugins": sum(1 for x in plugin_rows if x["class"] == "unsettled_plugin"),
                  "copyright_holders_presumed": bool(presumed), "foreign_copyright_files": excluded.get("foreign_copyright", {}).get("files", 0),
                  "non_cpp_code_in_unreal_loc": sum(non_cpp.values())}
+    own_plain = sum(r[2] for r in own)
     return {
-        "own_loc": sum(r[2] for r in own), "own_files": len(own), "by_language": dict(by_lang.most_common()),
+        "own_loc": own_plain + mod_loc, "own_files": len(own), "by_language": dict(by_lang.most_common()),
+        "loc_total_tree": sum(r[2] for r in rows), "own_loc_without_engine_modifications": own_plain,
+        "own_engine_modifications": {"loc": mod_loc if eng_label in ("verified", "estimated") else None,
+                                     "files": len(eng_mods), "label": eng_label, "method": eng_method},
+        "engine_sources": eng_public, "engine_association": uproject_associations(repo, names),
+        "cocos_projects": len(croots),
         "excluded": {k: excluded[k] for k in OWN_REASONS if k in excluded},
         "excluded_loc": sum(e["loc"] for e in excluded.values()),
         "unreal_projects": len(roots), "engine_fork": engine_fork, "studio_names_given": bool(studio), "settled": bool(settle),
@@ -1989,7 +2724,8 @@ def stage_own_code(repo: Path, studio: list, settle: dict, bp: bool = True) -> d
         "assets_own": assets_own, "assets_excluded": assets_excluded, "lfs_pointer_assets": lfs,
         "unsettled": unsettled,
         "_bp": {"status": bp_status, "total": bp_total, "own": dict(split["own"]), "excluded": dict(split["excluded"])},
-        "_own_ids": [[r[5], r[2]] for r in own],
+        "_own_ids": [[r[5], r[2]] for r in own] + [[r[5], eng_mods[r[0]]] for r in rows if r[0] in eng_mods],
+        "_own_paths": sorted({r[0] for r in own}),
         "_private": private,
     }
 
@@ -2115,6 +2851,14 @@ def write_private(out: Path, own: dict, label: str) -> None:
     L += ["", "## Non-C++ code inside Unreal projects (often Android/iOS template or SDK glue: confirm it is the studio's own)", "",
           "| top folder | language | LOC |", "|---|---|---|"]
     L += [f"| {x['top_folder']} | {x['language']} | {x['loc']:,} |" for x in pv.get("non_cpp_code_in_unreal", [])] or ["| none | | |"]
+    L += ["", "## Engine folders (untouched engine source is excluded; changed and added lines count as own engine modifications)", "",
+          "| folder | engine | upstream version | files | LOC | baseline | baseline path | modified LOC |", "|---|---|---|---|---|---|---|---|"]
+    L += [f"| {x['root']} | {x['kind']} | {x.get('upstream_version') or 'unknown'} | {x['files']:,} | {x['loc']:,} | {x['baseline']} | "
+          f"{x.get('baseline_path') or ''} | {'n/a' if x.get('modified_loc') is None else format(x['modified_loc'], ',')} |"
+          for x in pv.get("engine_folders", [])] or ["| none | | | | | | | |"]
+    for x in pv.get("engine_folders", []):
+        if x.get("top_modified_files"):
+            L += ["", f"Most-modified files in {x['root']}:", ""] + [f"- {p_}: {n:,} lines" for p_, n in x["top_modified_files"]]
     atomic_write(d / "settling.md", "\n".join(L) + "\n")
 
 
@@ -2284,6 +3028,12 @@ STRING_FIELDS = [re.compile(p) for p in (
     r"^perforce\.(status|label|method|first_change|last_change)$",
     r"^commit_ids\.(status|reason|file|own_files_file|salt_fingerprint|salt_source|hash|label|method)$",
     r"^code_table\.(project|type|type_label|engine|vcs|primary_language|first_commit|last_commit)$",
+    r"^own_code\.engine_sources\[\d+\]\.(kind|folder|upstream_version|version_source|baseline|label|method)$",
+    r"^own_code\.own_engine_modifications\.(label|method)$", r"^own_code\.engine_association\.launcher_versions\[\d+\]$",
+    r"^ai_check\.(status|label|method|verdict|first_ai_mark|first_config_file|first_high_pace_day|first_signal)$",
+    r"^ai_check\.config_files\.\w+\.first_added$", r"^ai_check\.by_(month|year)\.\d{4}(-\d{2})?\.(verdict|label)$",
+    r"^commit_buckets\.(cutoff|cutoff_early|status|ai_from|label|method)$",
+    r"^commit_buckets\.(pre_2025|human_2025_26|ai_assisted|likely_ai_assisted_after_ai_from|own_lines)\.(label|method|status)$",
 )]
 EMAIL_RX = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 ABS_PATH_RX = re.compile(r"(^|[\s\"'(])(/(Users|home|Volumes|mnt|var|tmp|opt|private)/|[A-Za-z]:\\)")
@@ -2424,6 +3174,31 @@ def summary_row(doc: dict) -> dict:
         row[f"mined_{k}"] = (tm.get("ideas_by_kind") or {}).get(k) if tm.get("ideas_by_kind") else None
     for k in TASK_KINDS:
         row[f"tasks_{k}"] = (tk["candidates"] or {}).get(k) if tk["candidates"] else None
+    # v0.7: two LOC figures, engine modifications, the AI check and the three buckets (appended, so older readers still work)
+    oc, ai, cb = doc.get("own_code") or {}, doc.get("ai_check") or {}, doc.get("commit_buckets") or {}
+    em = oc.get("own_engine_modifications") or {}
+    ol = cb.get("own_lines") or {}
+    la = cb.get("likely_ai_assisted_after_ai_from") or {}
+    row.update({
+        "loc_total_tree": oc.get("loc_total_tree"), "own_loc_removed": oc.get("removed_loc_total"),
+        "own_engine_modifications": em.get("loc"), "own_engine_modifications_label": em.get("label"),
+        "engine_sources": len(oc.get("engine_sources") or []) if oc.get("loc_total_tree") is not None else None,
+        "ai_explicit_commits": ai.get("explicit_ai_commits"), "ai_explicit_share": ai.get("explicit_ai_share"),
+        "ai_high_pace_commits": ai.get("high_pace_commits"), "ai_high_pace_share": ai.get("high_pace_share"),
+        "ai_first_signal": ai.get("first_signal"), "ai_verdict": ai.get("verdict"),
+        "ai_pace_median": (ai.get("pace") or {}).get("median_commits_per_person_day"),
+        "ai_pace_p90": (ai.get("pace") or {}).get("p90_commits_per_person_day"),
+        "ai_high_pace_person_days": (ai.get("pace") or {}).get("high_pace_person_days"),
+    })
+    for b in BUCKETS:
+        e = cb.get(b) or {}
+        row[f"bucket_{b}_commits"] = e.get("commits")
+        row[f"bucket_{b}_share"] = e.get("share")
+    for b in BUCKETS:
+        row[f"own_lines_{b}"] = ol.get(b)
+    row["own_lines_by_bucket_label"] = ol.get("label")
+    row["ai_from"] = cb.get("ai_from")
+    row["likely_ai_assisted_after_ai_from"] = la.get("commits")
     return row
 
 
@@ -2440,6 +3215,26 @@ def own_code_section(doc: dict) -> list:
               f"(non-blank lines including comments, each distinct file once); excluded {fmt(oc['excluded_loc'])} lines:", "",
               "| excluded because | files | lines |", "|---|---|---|"]
         L += [f"| {k.replace('_', ' ')} | {fmt(v['files'])} | {fmt(v['loc'])} |" for k, v in oc["excluded"].items()] or ["| nothing excluded | | |"]
+        L += ["", f"Whole tree: {fmt(oc.get('loc_total_tree'))} lines of code (engine, SDK and vendored code included) = "
+                  f"{fmt(oc['own_loc'])} own + {fmt(oc.get('removed_loc_total'))} removed above."]
+        em = oc.get("own_engine_modifications") or {}
+        if oc.get("engine_sources"):
+            L += ["", f"Engine sources in the tree: {fmt(len(oc['engine_sources']))}. Untouched engine source is never own code; "
+                      f"changed and added lines are (own engine modifications {fmt(em.get('loc'))}, label {em.get('label')}).", "",
+                  "| engine | folder | upstream version | files | lines | baseline | modified lines | label |", "|---|---|---|---|---|---|---|---|"]
+            L += [f"| {e['kind'].replace('_', ' ')} | {e['folder']} | {e.get('upstream_version') or 'unknown'} | {fmt(e['files'])} | "
+                  f"{fmt(e['loc'])} | {e['baseline'].replace('_', ' ')} | {fmt(e.get('modified_loc'))} | {e['label']} |"
+                  for e in oc["engine_sources"]]
+            L += [f"_{e['kind'].replace('_', ' ')}: {e['method']}._" for e in oc["engine_sources"] if e.get("method") and e["label"] != "verified"]
+        ea = oc.get("engine_association") or {}
+        if ea.get("projects"):
+            L += ["", f"Unreal projects' EngineAssociation: {fmt(ea['launcher_version'])} launcher version"
+                      + (f" ({', '.join(ea['launcher_versions'])})" if ea.get("launcher_versions") else "")
+                      + f", {fmt(ea['source_build_registered'])} registered source build, {fmt(ea['custom_build_name'])} custom build name, "
+                      f"{fmt(ea['empty_or_in_tree'])} empty (engine in the tree or unset)."]
+        if oc.get("cocos_projects"):
+            L += ["", f"Cocos projects: {fmt(oc['cocos_projects'])}; their library, temp, local, build and profiles folders and bundled "
+                      "engine copies are excluded (build output or engine source)."]
         cf = oc.get("content_folders") or {}
         if cf.get("total"):
             L += ["", f"Top-level Content folders: {fmt(cf['total'])} ({fmt(cf['own'])} own, {fmt(cf['template'])} template, "
@@ -2470,6 +3265,70 @@ def own_code_section(doc: dict) -> list:
           "|" + "---|" * (len(cols) + 2),
           "| " + " | ".join(str(ct.get(c)) if isinstance(ct.get(c), str) else fmt(ct.get(c)) for c in cols)
           + f" | {ct.get('first_commit') or 'n/a'} / {ct.get('last_commit') or 'n/a'} | {fmt(ct.get('assets_own'))} / {fmt(ct.get('assets_excluded'))} |"]
+    return L
+
+
+def ai_headline(doc: dict) -> list:
+    ai, cb = doc.get("ai_check") or {}, doc.get("commit_buckets") or {}
+    if ai.get("status") != "counted":
+        return []
+    L = [f"- AI check: {fmt(ai['explicit_ai_commits'])} commits ({fmt(ai['explicit_ai_share'])}) carry explicit AI marks (verified); "
+         f"{fmt(ai['high_pace_commits'])} ({fmt(ai['high_pace_share'])}) fall in person-days above {ai['pace']['threshold']} commits "
+         f"(estimated); first AI signal {ai.get('first_signal') or 'none'}; verdict {ai['verdict'].replace('_', ' ')}",
+         f"- Commit buckets: pre-2025 {fmt(cb['pre_2025']['commits'])} ({fmt(cb['pre_2025']['share'])}), human 2025-26 "
+         f"{fmt(cb['human_2025_26']['commits'])} ({fmt(cb['human_2025_26']['share'])}), AI-assisted {fmt(cb['ai_assisted']['commits'])} "
+         f"({fmt(cb['ai_assisted']['share'])})"]
+    la = cb.get("likely_ai_assisted_after_ai_from")
+    if la:
+        L[-1] += f"; self-reported: {fmt(la['commits'])} commits on or after {cb['ai_from']}, when the owner says heavy AI use began"
+    return L
+
+
+def ai_section(doc: dict) -> list:
+    ai, cb = doc.get("ai_check") or {}, doc.get("commit_buckets") or {}
+    L = ["", "## 13. AI check and commit buckets", ""]
+    if ai.get("status") != "counted":
+        return L + [f"Not run: {ai.get('method') or 'no history'}."]
+    pc = ai["pace"]
+    mk = ai["marks_by_kind"]
+    L += [f"Explicit AI marks (label verified): **{fmt(ai['explicit_ai_commits'])}** commits ({fmt(ai['explicit_ai_share'])}): "
+          f"co-author trailers {fmt(mk['coauthor_trailer'])}, AI trailers {fmt(mk['ai_trailer'])}, 'Generated with' lines "
+          f"{fmt(mk['generated_marker'])}, agent authors {fmt(mk['agent_author'])}, agent committers {fmt(mk['agent_committer'])} "
+          "(a commit can carry several). Subjects and free text are never searched, so a word such as codex in a game does not count.",
+          "",
+          f"Pace (label estimated): {fmt(pc['person_days'])} person-days by {fmt(pc['people'])} people; median "
+          f"{fmt(pc['median_commits_per_person_day'])} and 90th percentile {fmt(pc['p90_commits_per_person_day'])} non-merge commits per "
+          f"person-day, maximum {fmt(pc['max_commits_per_person_day'])}. {fmt(pc['high_pace_person_days'])} person-days exceed "
+          f"{pc['threshold']}, holding {fmt(ai['high_pace_commits'])} commits ({fmt(ai['high_pace_only_commits'])} of them with no explicit mark).",
+          "",
+          f"First explicit AI mark {ai.get('first_ai_mark') or 'none'}; first AI tool config file {ai.get('first_config_file') or 'none'}; "
+          f"first high-pace day after {doc.get('cutoff_early')} {ai.get('first_high_pace_day') or 'none'}."]
+    if ai.get("config_files"):
+        L += ["", "| AI tool config | first added | files added |", "|---|---|---|"]
+        L += [f"| {k.replace('_', ' ')} | {v['first_added']} | {fmt(v['files_added'])} |" for k, v in ai["config_files"].items()]
+    L += ["", "Buckets (every commit in exactly one; a repo that straddles the cutoff splits per commit):", "",
+          "| bucket | commits | share | of which | label |", "|---|---|---|---|---|",
+          f"| pre-2025 (before {cb['cutoff']}) | {fmt(cb['pre_2025']['commits'])} | {fmt(cb['pre_2025']['share'])} | "
+          f"pre-ChatGPT {fmt(cb['pre_2025']['pre_chatgpt'])}; AI-marked {fmt(cb['pre_2025']['ai_marked'])} | {cb['pre_2025']['label']} |",
+          f"| human 2025-26 | {fmt(cb['human_2025_26']['commits'])} | {fmt(cb['human_2025_26']['share'])} | bots "
+          f"{fmt(cb['human_2025_26']['bot_commits'])} | {cb['human_2025_26']['label']} |",
+          f"| AI-assisted | {fmt(cb['ai_assisted']['commits'])} | {fmt(cb['ai_assisted']['share'])} | AI-marked "
+          f"{fmt(cb['ai_assisted']['ai_marked'])}; pace only {fmt(cb['ai_assisted']['high_pace_only'])} | {cb['ai_assisted']['label']} |"]
+    la = cb.get("likely_ai_assisted_after_ai_from")
+    if la:
+        L += ["", f"Self-reported (--ai-from {cb['ai_from']}): {fmt(la['commits'])} non-bot commits on or after that date "
+                  f"(pre-2025 {fmt(la['of_which_pre_2025'])}, human 2025-26 {fmt(la['of_which_human_2025_26'])}, AI-assisted "
+                  f"{fmt(la['of_which_ai_assisted'])}) are likely AI-assisted by the owner's statement. The buckets above are unchanged."]
+    ol = cb.get("own_lines")
+    if ol:
+        L += ["", f"Own lines by bucket ({ol['status']}, label {ol['label']}, {fmt(ol.get('coverage_share'))} of own lines blamed): "
+                  f"pre-2025 {fmt(ol['pre_2025'])}, human 2025-26 {fmt(ol['human_2025_26'])}, AI-assisted {fmt(ol['ai_assisted'])}, "
+                  f"outside the measured history {fmt(ol['outside_measured_history'])}."]
+    L += ["", "| period | commits | AI-marked | high pace | median / p90 per person-day | verdict |", "|---|---|---|---|---|---|"]
+    L += [f"| {y} | {fmt(v['commits'])} | {fmt(v['explicit_ai_commits'])} | {fmt(v['high_pace_commits'])} | "
+          f"{fmt(v['median_commits_per_person_day'])} / {fmt(v['p90_commits_per_person_day'])} | {v['verdict'].replace('_', ' ')} ({v['label']}) |"
+          for y, v in ai["by_year"].items()]
+    L += ["", "Per month the same fields are in measure.json (`ai_check.by_month`)."]
     return L
 
 
@@ -2535,6 +3394,14 @@ def render_report(doc: dict) -> str:
           f"- {fmt(t['code_lines_total'])} lines of code{', estimated' if simple else ''} (comments and blank lines excluded; {fmt(t.get('nonblank_lines_total'))} "
           f"non-blank lines with comments) in {fmt(t['source_files'])} source files; main language {next(iter(t['languages']), 'n/a')}; "
           f"class {cl['primary_class']}",
+          *([] if (doc.get("own_code") or {}).get("loc_total_tree") is None else [
+              f"- Two LOC figures: **{fmt(doc['own_code']['loc_total_tree'])}** lines in the whole tree (engine, SDK and vendored "
+              f"code included) and **{fmt(doc['own_code']['own_loc'])}** own lines (label {doc['own_code']['label']}; "
+              f"{fmt(doc['own_code']['removed_loc_total'])} removed by the own-code rules, by reason in section 12"
+              + (f"; {fmt(doc['own_code']['own_engine_modifications']['loc'])} of the own lines are engine modifications, "
+                 f"label {doc['own_code']['own_engine_modifications']['label']}" if doc['own_code']['own_engine_modifications'].get('loc') else "")
+              + ")"]),
+          *ai_headline(doc),
           f"- Tests{est}: {fmt(tests['test_files'])} files, {fmt(tests.get('tests_declared'))} test cases declared, "
           f"test/source line ratio {ratio(tests['test_to_source_line_ratio'])}; test tools {', '.join(tests.get('frameworks') or []) or 'none detected'}",
           f"- {fmt(g['pre_cutoff_share'])} of commits are dated before {doc['cutoff']}"
@@ -2655,6 +3522,7 @@ def render_report(doc: dict) -> str:
             L += ["", "Generic task ideas:", ""] + [f"- {i['kind'].replace('_', ' ')}: {i['text']}" for i in c["ideas"]]
     L += people_section(doc)
     L += own_code_section(doc)
+    L += ai_section(doc)
     L += ["", "## Lanes", ""] + [f"- {k}: {v}" for k, v in doc["lanes"].items()]
     pv = doc.get("provenance") or {}
     if pv:
@@ -2666,7 +3534,9 @@ def render_report(doc: dict) -> str:
           "so it can also merge two different people who share a name.",
           "- Commit kinds come from message keywords plus the diff shape (a fix must delete lines); they are signals, not verified labels.",
           "- Functions and nesting come from regexes and indentation, not a parser.",
-          "- AI-assisted counts see only known agent addresses and product names in trailers and accounts; tools that leave neither are invisible.",
+          "- AI-assisted counts see only known agent addresses and product names in trailers and accounts, AI-specific trailers, "
+          "'Generated with <tool>' lines and AI tool config files; tools that leave no trace are invisible, so human_2025_26 is an "
+          "upper bound. High pace is a signal, not proof: imports, rebases and squash-merges can also bunch commits into one day.",
           "- Dates are author dates and can be rewritten by rebases or imports.", ""]
     L += dream_mod().section(doc.get("dream"))
     return "\n".join(L)
@@ -2710,7 +3580,9 @@ STABLE_FIELDS = ("git.commits", "git.merge_commits", "git.authors_human", "git.a
                  "tree.source_files", "tree.tracked_files", "tests.test_files", "tests.tests_declared", "tasks.candidates_total",
                  "tasks.capacity.mineable_commits", "fingerprints.root_commits", "fingerprints.commit_sketch",
                  "fingerprints.content_sketch", "provenance.head_commit_fingerprint", "provenance.measured_commit_fingerprint",
-                 "code_age.share_written_since_cutoff")
+                 "code_age.share_written_since_cutoff", "own_code.loc_total_tree", "ai_check.explicit_ai_commits",
+                 "ai_check.high_pace_commits", "commit_buckets.pre_2025.commits", "commit_buckets.human_2025_26.commits",
+                 "commit_buckets.ai_assisted.commits")
 
 
 def dig(doc, path):
@@ -2739,6 +3611,12 @@ def verify(claimed_path: Path, repo: Path, a) -> int:
                 "--cutoff-early", claimed.get("cutoff_early") or "2022-11-30",
                 "--label", claimed.get("label") or "verify", "--build", "detect", "--force",
                 "--blame-seconds", str((claimed.get("code_age") or {}).get("budget_seconds") or 0)]
+        cb_ = claimed.get("commit_buckets") or {}
+        if cb_.get("ai_from"):
+            argv += ["--ai-from", cb_["ai_from"]]
+        thr = ((claimed.get("ai_check") or {}).get("pace") or {}).get("threshold")
+        if thr:
+            argv += ["--pace-threshold", str(thr)]
         policy = (claimed.get("history_ref") or {}).get("policy")
         if policy == "all":
             argv.append("--all-refs")
@@ -2754,11 +3632,16 @@ def verify(claimed_path: Path, repo: Path, a) -> int:
     for f in STABLE_FIELDS:
         x, y = dig(claimed, f), dig(fresh, f)
         oc_ = claimed.get("own_code") or {}
-        if f == "own_code.own_loc" and (oc_.get("studio_names_given") or oc_.get("settled")):
-            lines.append((f, "skipped (counted with --studio-name or --settle; re-run with the same inputs to compare)"))
+        if f == "own_code.own_loc" and (oc_.get("studio_names_given") or oc_.get("settled")
+                                        or any(e.get("baseline") in ("provided", "local_install", "package_cache")
+                                               for e in oc_.get("engine_sources") or [])):
+            lines.append((f, "skipped (counted with --studio-name, --settle or an engine baseline; re-run with the same inputs to compare)"))
             continue
         if f == "code_age.share_written_since_cutoff" and (x is None or y is None):
             lines.append((f, "skipped (blame incomplete on one side)"))
+            continue
+        if x is None and f.split(".")[0] in ("ai_check", "commit_buckets") or (x is None and f == "own_code.loc_total_tree"):
+            lines.append((f, "skipped (not in this file: made by an older measure-code)"))
             continue
         same = x == y
         ok &= same
@@ -2830,6 +3713,14 @@ def main(argv=None) -> int:
                     help="re-measure the repo and check an existing measure.json (digests, fingerprints, stable counts)")
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--review", action="store_true", help="print every value in the output")
+    ap.add_argument("--ai-from", metavar="YYYY-MM-DD",
+                    help="the owner's statement of when the team began using AI heavily: adds a self-reported "
+                         "likely_ai_assisted_after_ai_from count; the verified buckets do not change")
+    ap.add_argument("--pace-threshold", type=int, default=PACE_THRESHOLD,
+                    help=f"AI check: a person-day with more non-merge commits than this is high pace (default {PACE_THRESHOLD})")
+    ap.add_argument("--engine-baseline", action="append", default=[], type=Path, metavar="PATH",
+                    help="a pristine upstream copy of an engine in the tree (an Unreal Engine folder, a Unity package, a Cocos "
+                         "engine) of the same version; changed and added lines versus it count as own engine modifications (repeatable)")
     ap.add_argument("--no-dream", action="store_true",
                     help="skip dream mode: no 'Why this is special' pitch is written after the audit")
     a = ap.parse_args(argv)
@@ -2843,6 +3734,15 @@ def main(argv=None) -> int:
         if k_ not in RESTRICTION_FLAGS:
             ap.error(f"--flag must be one of {', '.join(RESTRICTION_FLAGS)}")
         self_flags[k_] = v_.strip().lower() not in ("no", "false", "0")
+    if a.ai_from:
+        try:
+            dt.datetime.strptime(a.ai_from, "%Y-%m-%d")
+        except ValueError:
+            ap.error("--ai-from must be a date, YYYY-MM-DD")
+    for b_ in a.engine_baseline:
+        if not b_.expanduser().is_dir():
+            ap.error("--engine-baseline must be a folder")
+    a.engine_baseline = [b_.expanduser().resolve() for b_ in a.engine_baseline]
     if self_flags.get("client_owned") and not a.ownership:
         a.ownership = "client_owned"
     if a.verify:
@@ -2854,9 +3754,9 @@ def main(argv=None) -> int:
         ap.error("--out must be outside the repository")
     out.mkdir(parents=True, exist_ok=True)
     simple = a.mode == "simple"
-    st = Stages(out, a.force, a.mode)
+    st = Stages(out, a.force, f"{a.mode}-{VERSION}")
     lanes, reasons, info = {}, [], {}
-    ppl = None
+    ppl = aires = None
     state = repo_state(repo)
     pathspec = ["--", "."] if state["subtree"] else []
     ref = None
@@ -2879,6 +3779,9 @@ def main(argv=None) -> int:
         else:
             ppl = st.run(f"people-{a.cutoff}-{a.cutoff_early}-{h(a.link_salt, 8)}",
                          lambda: stage_people(repo, ref["_rev"], pathspec, a.cutoff, a.cutoff_early, a.link_salt))
+            aires = st.run(f"ai-{a.cutoff}-{a.cutoff_early}-{a.pace_threshold}",
+                           lambda: stage_ai(repo, ref["_rev"], pathspec, a.cutoff, a.cutoff_early, a.pace_threshold))
+            lanes["ai_check"] = "every commit: trailers, agent accounts, marker lines, AI config files and pace"
         try:
             head_fp = h("head:" + git(repo, "rev-parse", "HEAD").strip(), 32)
             measured_fp = h("head:" + git(repo, "rev-parse", ref["_rev"][0]).strip(), 32) if ref["_rev"][0] != "--all" else None
@@ -3008,11 +3911,15 @@ def main(argv=None) -> int:
         own = {"own_loc": None, "own_files": None, "by_language": {}, "excluded": {}, "excluded_loc": None,
                "unreal_projects": len(roots_), "engine_fork": None, "studio_names_given": bool(a.studio_name),
                "content_folders": {}, "assets_own": None, "assets_excluded": None, "lfs_pointer_assets": None, "unsettled": {},
+               "loc_total_tree": None, "own_loc_without_engine_modifications": None,
+               "own_engine_modifications": {"loc": None, "files": None, "label": "unknown", "method": "not run in simple mode"},
+               "engine_sources": [], "engine_association": None, "cocos_projects": None,
                "_bp": {"status": "not_run" if roots_ else "not_unreal", "total": {}, "own": {}, "excluded": {}}}
         lanes["own_code"] = "not run (simple mode)"
     else:
-        own = st.run(f"own-{h(json.dumps([a.studio_name, settle], sort_keys=True), 8)}",
-                     lambda: stage_own_code(repo, a.studio_name, settle))
+        has_hist = bool(state["has_commits"] and not gitres.get("history_shallow"))
+        own = st.run(f"own-{h(json.dumps([a.studio_name, settle, [str(x) for x in a.engine_baseline], has_hist], sort_keys=True), 8)}",
+                     lambda: stage_own_code(repo, a.studio_name, settle, baselines=a.engine_baseline, has_history=has_hist))
         lanes["own_code"] = "every code file read under the own-code rules" + (
             f"; Blueprint counter {own['_bp']['status'].replace('_', ' ')}" if own["unreal_projects"] else "")
     un = own.get("unsettled") or {}
@@ -3022,15 +3929,51 @@ def main(argv=None) -> int:
     open_items = [f"{v:,} {phr.get(k, k.replace('_', ' '))}" for k, v in un.items() if v and not isinstance(v, bool)]
     if un.get("copyright_holders_presumed"):
         open_items.append("the studio's copyright holder presumed (pass --studio-name)")
+    em = own.get("own_engine_modifications") or {}
+    if own["own_loc"] is not None and em.get("label") in ("estimated", "unknown"):
+        open_items.append("engine modifications " + ("estimated from history (pass --engine-baseline PATH for a verified count)"
+                                                     if em["label"] == "estimated" else "not counted (pass --engine-baseline PATH)"))
     doc["own_code"] = {k: v for k, v in own.items() if not k.startswith("_")}
     doc["own_code"].update(
         label="unknown" if own["own_loc"] is None else ("estimated" if open_items else "verified"),
         method=("not run in simple mode" if own["own_loc"] is None else
                 "non-blank lines including comments in code files, each distinct file content once, after excluding engine "
                 "source, third-party and unsettled plugins, Asset Store packages, template and bought content, build rules, "
-                "vendored and generated code and files whose copyright header names another holder"
+                "vendored and generated code and files whose copyright header names another holder; changed and added "
+                "lines in engine sources count back as own engine modifications"
                 + ("; to settle: " + "; ".join(open_items) if open_items else "")))
+    if own["own_loc"] is not None:
+        doc["own_code"]["removed_loc_total"] = own["excluded_loc"]
+        doc["own_code"]["reconciles"] = own["loc_total_tree"] == own["own_loc"] + own["excluded_loc"]
     doc["engine_content"] = blueprint_block(own, names_all)
+    doc["ai_check"] = ({k: v for k, v in aires.items() if not k.startswith("_")} if aires else
+                       {"commits": 0 if n_commits == 0 else None, "verdict": None, "status": "not_run"})
+    if aires:
+        doc["ai_check"].update(status="counted", label="estimated" if aires["high_pace_only_commits"] else "verified",
+                               method="explicit AI marks (verified): co-author and AI trailers naming an AI tool or agent address, "
+                                      "agent author or committer accounts, whole 'Generated with <tool>' lines; pace (estimated): "
+                                      f"non-merge commits per merged person per local day, high above {a.pace_threshold}. Subjects "
+                                      "and free text are never searched for tool names")
+    else:
+        doc["ai_check"].update(label="verified" if n_commits == 0 else "unknown",
+                               method="no complete history (folder without git, empty or shallow clone)")
+    doc["commit_buckets"] = bucket_block(aires, a.cutoff, a.cutoff_early, a.ai_from, n_commits)
+    if aires and not simple:
+        own_paths = set(own.get("_own_paths") or [])
+        ca_ = code_age
+        if code_age and code_age.get("_by_file") is not None:
+            missing = sorted(own_paths - set(code_age["_by_file"]))
+            if missing:  # own files the code-age lane does not blame (tests and so on)
+                extra = st.run("blame-own", lambda: dict(zip(("by_file", "complete"), blame_shas(repo, missing, max(30, a.blame_seconds)))))
+                ca_ = dict(code_age, _by_file={**code_age["_by_file"], **extra["by_file"]},
+                           complete=code_age.get("complete") and extra["complete"])
+        ol = own_lines_by_bucket(ca_, aires["_by_sha"], own_paths)
+        if ol is not None:
+            base_loc = own.get("own_loc_without_engine_modifications") or own["own_loc"]
+            ol["coverage_share"] = round(min(1.0, ol["lines_blamed"] / base_loc), 3) if base_loc else None
+        doc["commit_buckets"]["own_lines"] = ol
+    else:
+        doc["commit_buckets"]["own_lines"] = None
     doc["perforce"] = stage_p4(a.p4_path)
     p4_changes, p4_server = doc["perforce"].pop("_changes", []), doc["perforce"].pop("_server", "default")
     if doc["perforce"]["status"] != "not_requested":
@@ -3051,7 +3994,7 @@ def main(argv=None) -> int:
             share = round(min(1.0, gitres["_root_commit_files"] / tree["tracked_files"]), 3)
             doc["authenticity"]["initial_commit_file_share"] = share
             doc["authenticity"]["looks_like_bulk_import"] = share >= 0.8 and (gitres["commits"] or 0) < 30
-        doc["code_age"] = code_age
+        doc["code_age"] = {k: v for k, v in code_age.items() if not k.startswith("_")} if code_age else None
         doc["census"] = census
     else:
         tests.pop("mock_calls", None)

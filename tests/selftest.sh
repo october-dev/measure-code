@@ -126,7 +126,7 @@ import csv, json, sys, pathlib
 w = pathlib.Path(sys.argv[1])
 load = lambda p: json.loads((w / p / "measure.json").read_text())
 d = load("full")
-assert d["schema"] == "october.measure/v1" and d["kind"] == "code" and d["mode"] == "full" and d["tool_version"] == "0.6.0"
+assert d["schema"] == "october.measure/v1" and d["kind"] == "code" and d["mode"] == "full" and d["tool_version"] == "0.7.0"
 g = d["git"]
 assert g["commits"] == 9 and g["authors_human"] == 4 and g["authors_bot"] == 1, g
 assert g["pre_cutoff_commits"] == 2 and g["history_complete"] is True, g
@@ -551,5 +551,160 @@ sh = json.loads((w / "o-shallow/measure.json").read_text())["commit_ids"]
 assert sh["status"] == "not_written" and sh["count"] is None and sh["label"] == "unknown", sh
 assert not (w / "o-shallow/commits.sha256.txt").exists()
 print("selftest: commit ids across a fork (3 shared, 5 distinct), own file ids, salts and Perforce OK")
+PYEOF
+
+# v0.7: the AI check (trailers versus in-game words, pace), the three buckets, --ai-from, engine modifications, Cocos caches.
+A="$WORK/aichk"; mkdir -p "$A/src" && cd "$A" && git init -q -b main
+printf 'x = 0\n' > src/a.py; commit_as "2022-06-01T10:00:00Z" "Dev A" "a@example.com" "initial"
+printf 'x = 1\n' > src/a.py; commit_as "2024-03-01T10:00:00Z" "Dev A" "a@example.com" "Add codex entries for the lore codex" "" "" \
+  "$(printf 'Co-authored-by: Codex Keeper <keeper@game.example>\nTool: cursor for the level editor\nGenerated with codex data from the design sheet')"
+printf 'x = 2\n' > src/a.py; commit_as "2024-11-01T10:00:00Z" "Dev B" "b@example.com" "tune drift" "" "" "Co-Authored-By: Claude Opus 4.5 <noreply@anthropic.com>"
+printf 'x = 3\n' > src/a.py; commit_as "2025-01-15T10:00:00Z" "Dev A" "a@example.com" "add copilot mode for co-op" "" "" "The copilot drives the second car."
+printf 'x = 4\n' > src/a.py; commit_as "2025-02-01T10:00:00Z" "Dev B" "b@example.com" "add pause menu" "" "" "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+printf 'x = 5\n' > src/a.py; commit_as "2025-02-02T10:00:00Z" "Dev A" "a@example.com" "add save slots" "" "" "Assisted-by: Cursor"
+printf 'x = 6\n' > src/a.py; commit_as "2025-02-03T10:00:00Z" "Dev A" "a@example.com" "add replay" "Copilot" "198982749+Copilot@users.noreply.github.com"
+printf '# notes\n' > AGENTS.md; commit_as "2025-03-05T10:00:00Z" "Dev B" "b@example.com" "add notes"
+for i in $(seq 10 39); do printf "y = $i\n" > src/b.py; commit_as "2025-06-10T08:$i:00Z" "Dev C" "c@example.com" "step $i"; done
+for i in $(seq 10 34); do printf "z = $i\n" > src/c.py; commit_as "2025-07-01T08:$i:00Z" "Dev D" "d@example.com" "move $i"; done
+cd "$WORK"
+"$PY" "$M" "$A" --out "$WORK/o-ai" --label ai-repo --blame-seconds 60 >/dev/null 2>&1
+"$PY" "$M" "$A" --out "$WORK/o-ai-from" --label ai-repo --blame-seconds 0 --ai-from 2025-03-01 >/dev/null 2>&1
+"$PY" "$M" "$A" --out "$WORK/o-ai-simple" --label ai-repo --mode simple >/dev/null 2>&1
+
+# a tiny synthetic "engine": imported, then changed by a studio commit; a pristine copy is the baseline
+E="$WORK/enginefork"; mkdir -p "$E/Engine/Build" "$E/Engine/Source/Runtime/Core" "$E/Game/Source/Game" && cd "$E" && git init -q -b main
+printf '{"MajorVersion": 9, "MinorVersion": 9, "PatchVersion": 1, "BranchName": "x"}\n' > Engine/Build/Build.version
+for i in $(seq 1 10); do echo "int core_$i();"; done > Engine/Source/Runtime/Core/Core.cpp
+for i in $(seq 1 5); do echo "int math_$i();"; done > Engine/Source/Runtime/Core/Math.cpp
+printf 'int main() {\n  int a = 1;\n  return a;\n}\n' > Game/Source/Game/Game.cpp
+commit_as "2024-01-01T10:00:00Z" "Dev A" "a@example.com" "import engine"
+mkdir -p "$WORK/ue-base" && cp -R Engine "$WORK/ue-base/Engine"
+sed -i.bak 's/int core_3();/int core_3(int studio);/' Engine/Source/Runtime/Core/Core.cpp && rm Engine/Source/Runtime/Core/Core.cpp.bak
+printf 'int studio_a();\n\nint studio_b();\n' >> Engine/Source/Runtime/Core/Core.cpp
+printf 'int s1();\nint s2();\nint s3();\n' > Engine/Source/Runtime/Core/Studio.cpp
+commit_as "2024-02-01T10:00:00Z" "Dev A" "a@example.com" "engine: studio changes"
+cd "$WORK"
+"$PY" "$M" "$E" --out "$WORK/o-eng-base" --label eng --blame-seconds 0 --engine-baseline "$WORK/ue-base" >/dev/null 2>&1
+"$PY" "$M" "$E" --out "$WORK/o-eng-hist" --label eng --blame-seconds 0 >/dev/null 2>&1
+git clone -q "$E" "$WORK/enginefork-tag" && git -C "$WORK/enginefork-tag" tag 9.9.1-release HEAD~1
+"$PY" "$M" "$WORK/enginefork-tag" --out "$WORK/o-eng-tag" --label eng --blame-seconds 0 >/dev/null 2>&1
+
+# a Cocos Creator project with its lowercase caches, build output and bundled engine copies committed
+K="$WORK/cocos"; mkdir -p "$K/assets/scripts" "$K/library/imports/ab" "$K/temp/quick-scripts" "$K/local" "$K/build/web-mobile" \
+  "$K/native/engine/common/Classes" "$K/engine/cocos/core" && cd "$K" && git init -q -b main
+printf '{"engine": "cocos-creator-js", "packages": "packages", "version": "2.4.11"}\n' > project.json
+printf 'export class Game {\n  score = 0;\n  add(n: number) {\n    this.score += n;\n  }\n}\n' > assets/scripts/Game.ts
+for i in $(seq 1 50); do echo "var lib_$i = $i;"; done > library/imports/ab/x.js
+for i in $(seq 1 20); do echo "var tmp_$i = $i;"; done > temp/quick-scripts/y.js
+for i in $(seq 1 3); do echo "var loc_$i = $i;"; done > local/z.js
+for i in $(seq 1 7); do echo "var out_$i = $i;"; done > build/web-mobile/main.js
+for i in $(seq 1 40); do echo "declare const cc_$i: number;"; done > creator.d.ts
+for i in $(seq 1 10); do echo "int app_$i();"; done > native/engine/common/Classes/AppDelegate.cpp
+for i in $(seq 1 8); do echo "export const e$i = $i;"; done > engine/cocos/core/a.ts
+commit_as "2024-05-01T10:00:00Z" "Dev A" "a@example.com" "cocos project"
+cd "$WORK"
+"$PY" "$M" "$K" --out "$WORK/o-cocos" --label cocos --blame-seconds 0 >/dev/null 2>&1
+
+"$PY" - "$WORK" "$M" <<'PYEOF'
+import csv, importlib.util, json, sys, pathlib
+w = pathlib.Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location("m", sys.argv[2]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+load = lambda p: json.loads((w / p / "measure.json").read_text())
+# trailers and marker lines versus in-game words
+assert m.ai_marks("Co-authored-by: Codex Keeper <keeper@game.example>") == set()
+assert m.ai_marks("Generated with codex data from the design sheet") == set()
+assert m.ai_marks("Tool: cursor for the level editor") == set() and m.ai_marks("Tool: Cursor") == {"ai_trailer"}
+assert m.ai_marks("The codex and the copilot seat unlock in act two.") == set()
+assert m.ai_marks("\U0001f916 Generated with [Claude Code](https://claude.com/claude-code)") == {"generated_marker"}
+assert m.ai_marks("Co-Authored-By: Claude Opus 4.5 <noreply@anthropic.com>") == {"coauthor_trailer"}
+assert m.ai_marks("Assisted-by: GitHub Copilot") == {"ai_trailer"} and m.ai_marks("AI-assisted: yes") == {"ai_trailer"}
+assert m.ai_config_kind("AGENTS.md") == "agents_md" and m.ai_config_kind("game/.cursorrules") == "cursorrules"
+assert m.ai_config_kind("docs/codex.md") is None
+d = load("o-ai")
+ai, cb = d["ai_check"], d["commit_buckets"]
+assert ai["commits"] == 63 and ai["explicit_ai_commits"] == 4, ai
+mk = ai["marks_by_kind"]
+assert mk == {"coauthor_trailer": 1, "ai_trailer": 1, "generated_marker": 1, "agent_author": 0, "agent_committer": 1}, mk
+assert ai["by_month"]["2024-03"]["verdict"] == "no_ai_signal", "an in-game codex is not an AI mark"
+# pace: 30 commits in one person-day is high pace; 25 is not (the flag is for more than 25)
+pc = ai["pace"]
+assert pc["threshold"] == 25 and pc["high_pace_person_days"] == 1 and pc["max_commits_per_person_day"] == 30, pc
+assert pc["median_commits_per_person_day"] == 1 and pc["p90_commits_per_person_day"] == 25 and pc["people"] == 4, pc
+assert ai["high_pace_commits"] == 30 and ai["high_pace_only_commits"] == 30
+assert ai["by_month"]["2025-06"]["verdict"] == "high_pace" and ai["by_month"]["2025-06"]["label"] == "estimated"
+assert ai["by_month"]["2025-06"]["max_commits_per_person_day"] == 30 and ai["by_month"]["2025-06"]["high_pace_person_days"] == 1
+assert ai["by_month"]["2025-07"]["verdict"] == "no_ai_signal" and ai["by_month"]["2025-07"]["max_commits_per_person_day"] == 25
+assert ai["by_month"]["2025-02"]["verdict"] == "ai_marked" and ai["by_month"]["2025-02"]["label"] == "verified"
+assert ai["first_ai_mark"] == "2024-11-01" and ai["first_signal"] == "2024-11-01" and ai["first_config_file"] == "2025-03-05", ai
+assert ai["config_files"] == {"agents_md": {"first_added": "2025-03-05", "files_added": 1}}, ai["config_files"]
+assert ai["first_high_pace_day"] == "2025-06-10" and ai["verdict"] == "ai_marked"
+# the three buckets: every commit in exactly one
+assert cb["pre_2025"]["commits"] == 3 and cb["pre_2025"]["ai_marked"] == 1 and cb["pre_2025"]["pre_chatgpt"] == 1, cb["pre_2025"]
+assert cb["ai_assisted"]["commits"] == 33 and cb["ai_assisted"]["ai_marked"] == 3 and cb["ai_assisted"]["high_pace_only"] == 30
+assert cb["human_2025_26"]["commits"] == 27 and cb["total"] == 63
+assert sum(cb[b]["commits"] for b in m.BUCKETS) == d["git"]["commits"] == 63
+assert cb["pre_2025"]["commits"] == d["cutoffs"]["pre_2025"]["count"], "buckets agree with the pre-2025 cutoff"
+assert cb["pre_2025"]["label"] == "verified" and cb["ai_assisted"]["label"] == "estimated" and cb["human_2025_26"]["label"] == "estimated"
+assert cb["likely_ai_assisted_after_ai_from"] is None and cb["ai_from"] is None
+ol = cb["own_lines"]
+assert ol and ol["status"] == "complete" and ol["pre_2025"] + ol["human_2025_26"] + ol["ai_assisted"] == 3, ol
+assert ol["human_2025_26"] == 1 and ol["ai_assisted"] == 2 and ol["pre_2025"] == 0, ol    # a.py: AGENTS commit is not code; b.py high pace
+assert d["labels"]["ai_check.explicit_ai_commits"]["label"] == "verified"
+assert d["labels"]["ai_check.high_pace_commits"]["label"] == "estimated"
+# --ai-from adds a self-reported count and leaves the verified buckets alone
+f = load("o-ai-from")["commit_buckets"]
+assert all(f[b]["commits"] == cb[b]["commits"] for b in m.BUCKETS)
+la = f["likely_ai_assisted_after_ai_from"]
+assert f["ai_from"] == "2025-03-01" and la["commits"] == 56 and la["label"] == "self_reported", la
+assert la["of_which_ai_assisted"] == 30 and la["of_which_human_2025_26"] == 26 and la["of_which_pre_2025"] == 0, la
+assert load("o-ai-from")["labels"]["commit_buckets.likely_ai_assisted_after_ai_from"]["label"] == "self_reported"
+row = list(csv.DictReader(open(w / "o-ai-from/summary_row.csv")))[0]
+assert row["bucket_pre_2025_commits"] == "3" and row["bucket_ai_assisted_commits"] == "33" and row["bucket_human_2025_26_commits"] == "27"
+assert row["ai_explicit_commits"] == "4" and row["ai_high_pace_commits"] == "30" and row["likely_ai_assisted_after_ai_from"] == "56"
+assert row["ai_first_signal"] == "2024-11-01" and row["ai_verdict"] == "ai_marked" and row["ai_from"] == "2025-03-01"
+assert list(row)[:3] == ["label", "mode", "status"] and "own_loc" in row and "pre_cutoff_share" in row  # old columns kept
+rep = (w / "o-ai-from/report.md").read_text()
+assert "## 13. AI check and commit buckets" in rep and "Self-reported (--ai-from 2025-03-01): 56" in rep
+assert "- Commit buckets: pre-2025 3" in rep and "- AI check: 4 commits" in rep
+s = load("o-ai-simple")
+assert s["ai_check"]["explicit_ai_commits"] == 4 and s["commit_buckets"]["ai_assisted"]["commits"] == 33 and s["commit_buckets"]["own_lines"] is None
+assert load("shallow" if (w / "shallow/measure.json").exists() else "o-shallow")["commit_buckets"]["status"] == "not_run"
+# engine modifications versus a pristine baseline; estimated from history without one; an upstream tag as baseline
+b = load("o-eng-base")["own_code"]
+es = b["engine_sources"]
+assert len(es) == 1 and es[0]["kind"] == "unreal_engine" and es[0]["folder"] == "Engine" and es[0]["upstream_version"] == "9.9.1", es
+assert es[0]["baseline"] == "provided" and es[0]["label"] == "verified" and es[0]["modified_loc"] == 6, es
+assert es[0]["files_changed"] == 1 and es[0]["files_added"] == 1 and es[0]["files"] == 3 and es[0]["loc"] == 20, es
+assert b["own_engine_modifications"] == {"loc": 6, "files": 2, "label": "verified",
+                                         "method": "changed and added lines versus a pristine upstream copy"}, b["own_engine_modifications"]
+assert b["own_loc_without_engine_modifications"] == 4 and b["own_loc"] == 10 and b["loc_total_tree"] == 24, b
+assert b["excluded"]["engine_source"] == {"files": 3, "loc": 14} and b["removed_loc_total"] == 14 and b["reconciles"] is True, b
+assert "engine_source" in b["excluded"] and b["label"] == "verified", "untouched engine source stays excluded"
+hb = load("o-eng-hist")["own_code"]
+eh = hb["engine_sources"][0]
+assert eh["baseline"] == "history" and eh["label"] == "estimated" and eh["modified_loc"] == 6 and eh["files_touched"] == 2, eh
+assert eh["import_commits"] == 1 and eh["studio_commits"] == 1 and hb["own_loc"] == 10 and hb["label"] == "estimated", hb
+assert hb["own_engine_modifications"]["label"] == "estimated" and hb["reconciles"] is True
+tb = load("o-eng-tag")["own_code"]["engine_sources"][0]
+assert tb["baseline"] == "upstream_tag" and tb["label"] == "verified" and tb["modified_loc"] == 6, tb
+ids = [l for l in (w / "o-eng-base/own_files.sha256.txt").read_text().splitlines() if l and not l.startswith("#")]
+assert sorted(int(l.split()[1]) for l in ids) == [3, 3, 4], ids   # Game.cpp 4, Core.cpp 3 changed lines, Studio.cpp 3
+row = list(csv.DictReader(open(w / "o-eng-base/summary_row.csv")))[0]
+assert row["loc_total_tree"] == "24" and row["own_loc"] == "10" and row["own_engine_modifications"] == "6" and row["own_loc_removed"] == "14"
+er = (w / "o-eng-base/report.md").read_text()
+assert "- Two LOC figures: **24** lines in the whole tree" in er and "**10** own lines" in er and "| unreal engine | Engine | 9.9.1 |" in er
+pv = (w / "o-eng-base/.private/settling.md").read_text()
+assert "Engine folders" in pv and "ue-base" in pv, "the baseline path stays in the private list"
+assert "ue-base" not in json.dumps(load("o-eng-base")) and "ue-base" not in er
+# Cocos: lowercase caches and build output are not own code, nor are bundled engine copies
+c = load("o-cocos")["own_code"]
+assert c["cocos_projects"] == 1 and c["own_loc"] == 6 and c["own_files"] == 1, c
+assert c["excluded"]["build_output_or_cache"] == {"files": 4, "loc": 80}, c["excluded"]
+assert c["excluded"]["engine_source"] == {"files": 3, "loc": 58}, c["excluded"]
+assert c["loc_total_tree"] == 144 and c["reconciles"] is True, c
+kinds = sorted((e["kind"], e["folder"], e["upstream_version"]) for e in c["engine_sources"])
+assert kinds == [("cocos_engine", "engine", "2.4.11"), ("cocos_native", "native", "2.4.11")], kinds
+assert all(e["modified_loc"] == 0 for e in c["engine_sources"])
+print("selftest: AI check, pace flags, buckets, --ai-from, engine baseline and Cocos caches OK")
 PYEOF
 echo "selftest: passed"

@@ -1,6 +1,6 @@
 # measure-code
 
-An agent skill for Claude Code, Codex, Grok, Hermes and other coding agents that measures one git repository **on your own machine** and writes counts only: history, authors (counted, never named), lines by language, tests and test tools, classification, engineering signals, code age, a build probe, logic depth, capacity (mineable commits), a reviewer census with task mining, people by year (identities merged and hashed), commits naming ticket keys, pre-2025 and pre-ChatGPT shares, own lines of code under buyer rules, Unreal Blueprints and Blueprint nodes, optional Perforce history, the buyer's per-repo code table, labels on every number and restriction flags. It ends with a short, clearly labelled **"Why this is special"** pitch that the agent writes after the audit (dream mode).
+An agent skill for Claude Code, Codex, Grok, Hermes and other coding agents that measures one git repository **on your own machine** and writes counts only: history, authors (counted, never named), lines by language, tests and test tools, classification, engineering signals, code age, a build probe, logic depth, capacity (mineable commits), a reviewer census with task mining, people by year (identities merged and hashed), commits naming ticket keys, pre-2025 and pre-ChatGPT shares, an AI-authorship check with three commit buckets (pre-2025, human 2025-26, AI-assisted), two LOC figures (the whole tree, and own lines of code under buyer rules, with engine modifications counted as own), Unreal Blueprints and Blueprint nodes, optional Perforce history, the buyer's per-repo code table, labels on every number and restriction flags. It ends with a short, clearly labelled **"Why this is special"** pitch that the agent writes after the audit (dream mode).
 
 It is one of the October measurement skills:
 
@@ -72,6 +72,9 @@ Or in your coding agent (Claude Code, Codex, Grok, Hermes ...):
 | `--install` | off | with discover/full: install dependencies from the lockfile first. **Uses the network** and runs install scripts (scratch HOME, credential-like env vars removed) |
 | `--max-roots N` | 3 | project roots the build probe tries, largest first (subfolders included) |
 | `--blame-seconds N` | 300 | time budget for the code-age lane (0 skips it). When it runs out, the lane is partial and reports its coverage |
+| `--ai-from DATE` | none | the owner's statement of when the team began using AI heavily: adds a self-reported `likely_ai_assisted_after_ai_from` count; the verified buckets do not change |
+| `--pace-threshold N` | 25 | AI check: a person-day with more non-merge commits than this is high pace |
+| `--engine-baseline DIR` | none | a pristine upstream copy of an engine in the tree (same version); changed and added lines versus it count as own engine modifications (repeatable) |
 | `--verify FILE` | none | re-measure the repo and check an existing measure.json (digests, fingerprints, stable counts) |
 | `--sample-files N` | 400 | simple mode: source files to read |
 | `--force` / `--review` | off | recompute cached stages / print every value |
@@ -103,6 +106,34 @@ Each id is the first 16 hex characters of `sha256(salt|kind|<commit sha, changel
 
 **Safe to send.** The lists hold hashes, days and line counts only. The salt never leaves the studio's machine (it sits in a `.state/` folder that is never shared), so nobody can turn a line back into a commit or file, or match it to another studio's list. The salt fingerprint in the header only shows whether two lists used the same salt.
 
+### AI check, the three buckets and two LOC figures
+
+Buyers price pre-2025 code and want to see how much later work was written with AI tools. Every run reads each commit's trailers, author and committer accounts and whole "Generated with <tool>" lines (never the subject or free text, so a game's "codex" does not count), lists AI tool config files (`AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `GEMINI.md` and others) by the date they were first added, and measures pace: non-merge commits per person per day, with a flag above 25. Explicit marks are `verified`; pace alone is `estimated`. Each commit then falls in exactly one bucket: `pre_2025`, `human_2025_26` or `ai_assisted`. `--ai-from DATE` adds the owner's own statement as a separate, `self_reported` count. From the synthetic repo in the selftest:
+
+```json
+"ai_check": {
+  "commits": 63, "explicit_ai_commits": 4, "explicit_ai_share": 0.063,
+  "high_pace_commits": 30, "high_pace_share": 0.476, "high_pace_only_commits": 30,
+  "marks_by_kind": {"coauthor_trailer": 1, "ai_trailer": 1, "generated_marker": 1, "agent_author": 0, "agent_committer": 1},
+  "pace": {"person_days": 10, "median_commits_per_person_day": 1, "p90_commits_per_person_day": 25,
+           "max_commits_per_person_day": 30, "threshold": 25, "high_pace_person_days": 1, "people": 4},
+  "first_ai_mark": "2024-11-01", "first_config_file": "2025-03-05", "first_high_pace_day": "2025-06-10",
+  "first_signal": "2024-11-01", "config_files": {"agents_md": {"first_added": "2025-03-05", "files_added": 1}},
+  "verdict": "ai_marked",
+  "by_month": {"2025-06": {"commits": 30, "high_pace_commits": 30, "median_commits_per_person_day": 30, "verdict": "high_pace", "label": "estimated"}, "...": {}}
+},
+"commit_buckets": {
+  "pre_2025": {"commits": 3, "share": 0.048, "pre_chatgpt": 1, "ai_marked": 1, "label": "verified"},
+  "human_2025_26": {"commits": 27, "share": 0.429, "label": "estimated"},
+  "ai_assisted": {"commits": 33, "share": 0.524, "ai_marked": 3, "high_pace_only": 30, "label": "estimated"},
+  "ai_from": "2025-03-01",
+  "likely_ai_assisted_after_ai_from": {"commits": 56, "of_which_human_2025_26": 26, "of_which_ai_assisted": 30, "label": "self_reported"},
+  "own_lines": {"pre_2025": 0, "human_2025_26": 1, "ai_assisted": 2, "status": "complete", "label": "verified"}
+}
+```
+
+`own_code` always carries two figures: `loc_total_tree` (every code file, engine and SDK included) and `own_loc` (the own-code rules), with the removed lines by reason in `excluded`. Engine sources in the tree (an Unreal `Engine/` folder, an embedded Unity package, a Cocos engine copy) are listed with their upstream version and size; the studio's changes to them count as own code (`own_engine_modifications`), measured against a pristine copy (`--engine-baseline`, Unity's package cache or an upstream release tag: verified) or estimated from the commits after the engine import. Untouched engine source never counts. The new fields are appended to `summary_row.csv`; every older column is unchanged.
+
 See [`examples/`](examples/) for output built from **synthetic** data.
 
 ## Lanes
@@ -123,7 +154,13 @@ See [`examples/`](examples/) for output built from **synthetic** data.
 | people by year: merged identities (email, GitHub noreply login, normalised name), unique people and active person-months, hashed person keys | yes | yes |
 | ticket references: commits naming `ABC-123` or `#123`, per pattern, hashed keys for bug → fix linking | yes | yes |
 | labels on every material number, pre-2025 and pre-ChatGPT cutoffs, restriction flags, engine content counts | yes | yes |
+| AI check per commit: AI co-author and AI trailers, agent accounts, "Generated with" lines (never subjects or free text), AI tool config files by first-added date, pace per person-day (median, p90, high-pace flag above 25), verdict per month and year | yes | yes |
+| three commit buckets (pre-2025, human 2025-26, AI-assisted), every commit in exactly one; `--ai-from` self-reported count | yes | yes |
+| own lines by bucket (git blame of own files) | - | yes |
 | own code: buyer exclusion rules, each file content once, a private settling list for the studio | - | yes |
+| two LOC figures: the whole tree and own code, with the removed lines by reason | - | yes |
+| engine sources (Unreal `Engine/`, embedded Unity packages, Cocos engine copies, Godot): upstream version, size, modifications versus `--engine-baseline`, Unity's package cache or an upstream tag (verified), or from history (estimated) | - | yes |
+| Cocos projects: lowercase `library/`, `temp/`, `local/`, `build/`, `profiles/` and bundled engine copies excluded from own code | - | yes |
 | Unreal Blueprints and nodes with the vendored `count_blueprints.py`, own vs excluded, LFS and cooked flags | - | yes |
 | Perforce history (`--p4-path`), fresh-upload check, the buyer's per-repo code table | yes | yes |
 | provenance: head-commit fingerprint, scripts digest, payload digest; `--verify` | yes | yes |
@@ -154,7 +191,7 @@ python3 $SKILL/scripts/add_dream.py draft.txt --out ./measure-out/game-client --
 bash tests/selftest.sh
 ```
 
-It covers full and simple mode, people by year with identity merging and the link salt, ticket references, both cutoffs, labels, restriction flags, own-code exclusions, the Blueprint counter on synthetic Unreal packages (TOTAL-line parsing, duplicates, LFS pointers, own vs template content), settling, the fresh-upload check, Perforce through a stub `p4`, the status rules (a default run without a requested build is `measured`), dream mode (insert, validation, re-runs and `--no-dream`), the census and task-mining rules, capacity and strict fix detection, PR and AI-co-author matching, branch selection, multi-root builds with failure attribution, empty repos, folders without git, shallow clones, partial code age, `--verify` and the output boundary, all on throwaway synthetic repos. It passes on Python 3.9 and later.
+It covers full and simple mode, the AI check (AI trailers versus an in-game "codex", pace flags), the three buckets on a synthetic repo spanning 2022 to 2025, `--ai-from`, engine modifications versus a pristine baseline, from history and from an upstream tag on a tiny synthetic engine, the Cocos cache exclusion, people by year with identity merging and the link salt, ticket references, both cutoffs, labels, restriction flags, own-code exclusions, the Blueprint counter on synthetic Unreal packages (TOTAL-line parsing, duplicates, LFS pointers, own vs template content), settling, the fresh-upload check, Perforce through a stub `p4`, the status rules (a default run without a requested build is `measured`), dream mode (insert, validation, re-runs and `--no-dream`), the census and task-mining rules, capacity and strict fix detection, PR and AI-co-author matching, branch selection, multi-root builds with failure attribution, empty repos, folders without git, shallow clones, partial code age, `--verify` and the output boundary, all on throwaway synthetic repos. It passes on Python 3.9 and later.
 
 ## License
 
