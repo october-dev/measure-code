@@ -126,7 +126,7 @@ import csv, json, sys, pathlib
 w = pathlib.Path(sys.argv[1])
 load = lambda p: json.loads((w / p / "measure.json").read_text())
 d = load("full")
-assert d["schema"] == "october.measure/v1" and d["kind"] == "code" and d["mode"] == "full" and d["tool_version"] == "0.8.4"
+assert d["schema"] == "october.measure/v1" and d["kind"] == "code" and d["mode"] == "full" and d["tool_version"] == "0.8.5"
 g = d["git"]
 assert g["commits"] == 9 and g["authors_human"] == 4 and g["authors_bot"] == 1, g
 assert g["pre_cutoff_commits"] == 2 and g["history_complete"] is True, g
@@ -792,7 +792,7 @@ import json, sys, pathlib, subprocess
 x = pathlib.Path(sys.argv[1])
 L = lambda o: json.loads((x / o / "measure.json").read_text())
 d = L("o-sync")
-assert d["tool_version"] == "0.8.4"
+assert d["tool_version"] == "0.8.5"
 s, b, r = d["sync"], d["branches"], d["history_ref"]
 assert s["status"] == "fetched" and s["remotes_counted"] == 1 and s["commits_fetched"] == 2, ("re-run fetched the 2 new commits", s)
 assert d["git"]["commits"] == 12 + 3 + 3 + 2 + 1, ("cache recomputed after the sync; the deleted mobile branch is kept (no prune)", d["git"]["commits"])
@@ -944,6 +944,53 @@ assert m.text_problems("census.summary", "Most of the netcode came from will pag
 print("selftest: 0.8.4 git-flow subjects, other remotes, name filters OK")
 PYEOF4
 # a console that cannot print every character (cp1252 or ascii on Windows) never crashes a run
+# 0.8.5: ports edited by more than a line on the same day are another branch line (no high-pace day); an engine fork
+# without --exclude-remote is flagged; an unknown --exclude-remote name is refused
+P4="$X/ports4"; mkdir -p "$P4" && cd "$P4" && git init -q -b main && printf 'def base():\n    return 0\n' > base.py && commit_as "2024-12-01T10:00:00Z" "Dev One" "one@example.com" "base"
+git checkout -q -b xbox && git checkout -q -b ps && git checkout -q main
+for i in $(seq 1 9); do printf "def fix$i():\n    a = 1\n    b = 2\n    return $i\n" > "fix$i.py"; commit_as "2025-03-01T1${i}:00:00Z" "Dev One" "one@example.com" "handle case $i"; done
+for br in xbox ps; do git checkout -q $br; for i in $(seq 1 9); do printf "def fix$i():\n    x = 10  # $br\n    y = 20  # $br\n    z = 30\n    w = 40\n    return $i\n" > "fix$i.py"; commit_as "2025-03-01T1${i}:30:00Z" "Dev One" "one@example.com" "handle case $i"; done; done
+git checkout -q main && cd "$WORK"
+mc "$P4" --out "$X/o-ports4" --mode simple
+EU="$X/eng-up"; mkdir -p "$EU" && cd "$EU" && git init -q -b main
+for i in $(seq 1 12); do printf "int e$i(void) { return $i; }\n" > "e$i.c"; commit_as "2021-0$(( (i % 9) + 1 ))-05T10:00:00Z" "Eng $i" "eng$i@example.org" "engine $i"; done
+git clone -q --bare "file://$EU" "$X/eng-studio.git" && git clone -q "file://$X/eng-studio.git" "$X/eng-work" && cd "$X/eng-work"
+for i in 1 2; do printf "int g$i(void) { return $i; }\n" > "g$i.c"; commit_as "2024-05-0${i}T10:00:00Z" "Dev One" "one@example.com" "game $i"; done
+git push -q origin main && git remote add upstream "file://$EU" && git fetch -q upstream && cd "$WORK"
+mc "$X/eng-work" --out "$X/o-engflag" --mode simple
+rc=0; "$PY" "$M" "$X/eng-work" --out "$X/o-engbad" --mode simple --exclude-remote upstrem --no-dream >/dev/null 2>&1 || rc=$?
+[ $rc -eq 2 ] || { echo "FAIL - an unknown --exclude-remote name must be refused"; exit 1; }
+BK="$X/backup"; git clone -q "file://$X/eng-studio.git" "$BK" && cd "$BK" && git remote add backup "file://$X/eng-studio.git" && git fetch -q backup && cd "$WORK"
+mc "$BK" --out "$X/o-backup" --mode simple
+MEASURE_CODE_NEAR_DUP_SECONDS=0 "$PY" "$M" "$TP" --out "$X/o-budget" --mode simple --no-dream >/dev/null 2>&1
+"$PY" - "$X" "$M" <<'PYEOF2'
+import json, sys, pathlib
+x = pathlib.Path(sys.argv[1])
+L = lambda p: json.loads((x / p / "measure.json").read_text())
+p4 = L("o-ports4")
+ai = p4["ai_check"]
+assert p4["git"]["commits"] == 28 and ai["high_pace_commits"] == 0 and p4["commit_buckets"]["ai_assisted"]["commits"] == 0, ("edited same-day ports are other branch lines, not a high-pace day", p4["git"]["commits"], ai.get("high_pace_commits"))
+assert ai["pace"]["branch_lines"] >= 3, ai["pace"]
+ef = L("o-engflag")
+assert "uncounted_remote_shares_history" in ef["status_reasons"], ef["status_reasons"]
+assert "exclude-remote" in (x / "o-engflag" / "report.md").read_text()
+bk = L("o-backup")
+assert "uncounted_remote_shares_history" not in bk["status_reasons"], ("a backup mirror is not an engine fork", bk["status_reasons"])
+import importlib.util
+spec = importlib.util.spec_from_file_location("m", str(pathlib.Path(sys.argv[2]))); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+for t in ("Meshes exported by maya are cleaned up", "The dev added hot reload to the editor", "Mark fixed points on the spline",
+          "Physics and rendering code share one scheduler", "Jobs run by jenkins nightly"):
+    assert not m.person_like(t), t
+for t in ("credit: olga petrova", "written by priyanka", "jane fixed the netcode and rahul rewrote the lobby"):
+    assert m.person_like(t), t
+for tag in ("tool:Maya Pipeline", "engine:Unreal Engine", "genre:Tower Defense", "project:Star Fall"):
+    assert not m.text_problems("tags[0]", tag, set(), check_names=False), tag
+for tag in ("client:Jane Roe", "by:wei zhang", "owner:jane roe"):
+    assert m.text_problems("tags[0]", tag, set(), check_names=False), tag
+bud = L("o-budget")["branches"]["duplicate_patches"]
+assert bud["near_duplicate_budget_hit"] is True and bud["status"] == "checked_partial", bud
+print("selftest: 0.8.5 branch-line pace, engine-fork hint, unknown --exclude-remote OK")
+PYEOF2
 PYTHONIOENCODING=ascii "$PY" "$M" "$GF" --out "$X/o-ascii" --mode simple --no-sync --tag "genre:café arena" --review >/dev/null
 test -s "$X/o-ascii/report.md"
 echo "selftest: ascii console OK"

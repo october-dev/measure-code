@@ -40,7 +40,7 @@ python3 $SKILL/scripts/measure_code.py ~/code/my-game \
     --out ./measure-out/game-client --label game-client --tag project:my-game
 ```
 
-Reasons: `simple_mode`, `not_a_git_repository`, `no_commits`, `shallow_clone`, `census_not_run`, `task_mining_skipped`, `build_failed`, `build_environment_missing`, `build_timed_out`, `build_unsupported`, `code_age_partial`, `code_age_not_run`, `sync_failed`, `tree_not_primary`, `census_sentences_dropped` (a census sentence failed the privacy check when the run read census.json: rewrite it and re-run add_census.py). Failing tests are not a reason: the pass rate is reported, and `tests: some_failed` is recorded as info.
+Reasons: `simple_mode`, `not_a_git_repository`, `no_commits`, `shallow_clone`, `census_not_run`, `task_mining_skipped`, `build_failed`, `build_environment_missing`, `build_timed_out`, `build_unsupported`, `code_age_partial`, `code_age_not_run`, `sync_failed`, `tree_not_primary`, `census_sentences_dropped` (a census sentence failed the privacy check when the run read census.json: rewrite it and re-run add_census.py), `uncounted_remote_shares_history` (a remote that is not counted holds most of the counted history, written mostly by other people: an engine or template fork; if that history was inherited, re-run with `--exclude-remote <that remote>`). Failing tests are not a reason: the pass rate is reported, and `tests: some_failed` is recorded as info.
 
 The build reasons apply only to a build you asked for (`--build discover` or `full`). With the default `--build detect` no build is executed, and that is recorded as info (`status_info: {"build": "not_requested"}`), not as a reason for `partial`. Simple mode is always `estimate`.
 
@@ -71,7 +71,7 @@ Or in your coding agent (Claude Code, Codex, Grok, Hermes ...):
 | `--no-sync` | off | skip the fetch from the remote (by default every branch and tag of the studio's remote is fetched and a shallow clone completed first; nothing is pruned, the checkout is never changed) |
 | `--tree primary\|head` | primary | primary = measure files on the remote's default branch (the checkout if it is that branch plus unpushed commits; the branch with the most source if the default is empty or trivially small), in a temporary worktree when it isn't the checkout; head = the checked-out files |
 | `--remote NAME` | the checkout's remote, else origin | also fetch and count this remote (repeatable); by default an engine's upstream or a fork source is not counted |
-| `--exclude-remote NAME` | none | leave out the history this remote holds (repeatable): use it for an engine fork's upstream. Other remotes (backup mirror, teammate's fork, old host) are never subtracted by default |
+| `--exclude-remote NAME` | none | leave out the history this remote holds (repeatable): use it for an engine fork's upstream; an unknown name is refused. Other remotes (backup mirror, teammate's fork, old host) are never subtracted by default |
 | `--build detect\|discover\|full` | detect | discover builds each project root and lists tests; full also runs the suites. Both **execute repo code** |
 | `--install` | off | with discover/full: install dependencies from the lockfile first. **Uses the network** and runs install scripts (scratch HOME, credential-like env vars removed) |
 | `--max-roots N` | 3 | project roots the build probe tries, largest first (subfolders included) |

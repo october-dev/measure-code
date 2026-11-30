@@ -2,7 +2,7 @@
   "schema": "october.measure/v1",
   "kind": "code",
   "tool": "measure-code",
-  "tool_version": "0.8.4",
+  "tool_version": "0.8.5",
   "mode": "full",
   "status": "partial",
   "estimate": false,
@@ -13,7 +13,7 @@
   "status_info": {
     "build": "not_requested"
   },
-  "measured_at": "2026-11-30T14:15:57Z",
+  "measured_at": "2026-11-30T15:28:53Z",
   "label": "starfall-client",
   "tags": [
     "project:starfall"
@@ -887,7 +887,8 @@
       "max_commits_per_person_day": 1,
       "threshold": 25,
       "high_pace_person_days": 0,
-      "people": 3
+      "people": 3,
+      "branch_lines": 1
     },
     "first_ai_mark": null,
     "first_config_file": null,
@@ -1742,7 +1743,8 @@
     "p4_changes": 0,
     "own_files_file": "own_files.sha256.txt",
     "own_files": 55,
-    "salt_fingerprint": "477f681d3f64",
+    "ids_sha256": "95ad4bd68618827bbd29fbd10e91933583f7a1ecbc21945b1258d392b3080bae",
+    "salt_fingerprint": "e4f03c8532e3",
     "salt_source": "this run only",
     "hash": "first 16 hex characters of sha256(salt|kind|id); the salt never leaves this machine",
     "label": "verified",
@@ -1752,7 +1754,7 @@
     "head_commit_fingerprint": "2430cef978d6340f6df758ee1f87ea4b",
     "measured_commit_fingerprint": null,
     "tree_commit_fingerprint": "2430cef978d6340f6df758ee1f87ea4b",
-    "scripts_digest": "b951376143cbf999812ef5d9b5642c45",
-    "payload_digest": "089c992687ea6dea2c1a975b8505a1d6"
+    "scripts_digest": "6881db1fdac4bd873e894e409376eadb",
+    "payload_digest": "89b72bbd446bfaa14cbd66b7862cf738"
   }
 }

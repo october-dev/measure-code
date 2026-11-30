@@ -63,7 +63,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 TOOL = "measure-code"
-VERSION = "0.8.4"
+VERSION = "0.8.5"
 SCHEMA = "october.measure/v1"
 SKETCH_K = 256
 TASK_KINDS = ("bugfix", "feature", "restructure", "exploratory")
@@ -640,6 +640,9 @@ def patch_ids(repo: Path, args: list, timeout: int) -> dict:
     return out
 
 
+NEAR_DUP_BUDGET = int(os.environ.get("MEASURE_CODE_NEAR_DUP_SECONDS", "900"))
+
+
 def duplicate_patches(repo: Path, union: list, primary: str, timeout: int = 3600) -> dict:
     """Cherry-picked copies (a platform port carrying the same change, a rebased branch): non-merge commits outside the
     measured branch whose patch already exists on it, or on another branch, are counted once."""
@@ -679,6 +682,44 @@ def duplicate_patches(repo: Path, union: list, primary: str, timeout: int = 3600
     # comments" on different files) is never enough.
     near = []
     sigs = {}
+    budget_hit = False
+    t_start = time.time()
+
+    def parse_diff(text):
+        files, lines, cur = set(), Counter(), None
+        for ln in text.splitlines():
+            if ln.startswith("+++ ") or ln.startswith("--- "):
+                pth = ln[4:].strip()
+                if pth != "/dev/null":
+                    cur = pth[2:] if pth[:2] in ("a/", "b/") else pth
+                    files.add(cur)
+            elif ln[:1] in "+-" and not ln.startswith(("+++", "---")):
+                body_ = re.sub(r"\s+", "", ln[1:])
+                if body_:
+                    lines[(cur, ln[0], body_)] += 1
+        return frozenset(files), lines
+
+    def prefetch(shas):
+        """One `git log -p` for many commits instead of one `git show` each."""
+        for i in range(0, len(shas), 500):
+            chunk = [c for c in shas[i:i + 500] if c not in sigs]
+            if not chunk:
+                continue
+            try:
+                p1 = subprocess.run(["git", "-C", str(repo), "log", "-p", "--no-walk=unsorted", "--no-merges", "--no-color",
+                                     "--no-ext-diff", "--no-renames", "--unified=0", "--format=\x1e%H", "--stdin"],
+                                    input=("\n".join(chunk) + "\n").encode(), capture_output=True, env=GIT_ENV,
+                                    timeout=max(30, NEAR_DUP_BUDGET - (time.time() - t_start)))
+            except subprocess.TimeoutExpired:
+                return False
+            for rec in p1.stdout.decode("utf-8", "replace").split("\x1e"):
+                head, _, body = rec.partition("\n")
+                if head.strip():
+                    sigs[head.strip()] = parse_diff(body)
+            if time.time() - t_start > NEAR_DUP_BUDGET:
+                return False
+        return True
+
     def sig(c):
         if c not in sigs:
             files, lines = set(), Counter()
@@ -717,9 +758,16 @@ def duplicate_patches(repo: Path, union: list, primary: str, timeout: int = 3600
         on_primary = set(rev_list(repo, "--no-merges", primary))
         kept = {}
         skipped = set(skip)
+        groups = Counter((m_[0], re.sub(r"\s+", " ", m_[2].lower())) for m_ in meta.values())
+        cands = [x for x, m_ in meta.items() if x not in skipped and groups[(m_[0], re.sub(r"\s+", " ", m_[2].lower()))] > 1]
+        if not prefetch(cands):
+            budget_hit = True
         for sha in sorted(meta, key=lambda x: (x not in on_primary, meta[x][1], x)):
             if sha in skipped:
                 continue
+            if budget_hit or time.time() - t_start > NEAR_DUP_BUDGET:
+                budget_hit = True
+                break
             em, at, subj, body = meta[sha]
             key = (em, re.sub(r"\s+", " ", subj.lower()))
             if sha not in on_primary and ("cherry picked from commit" in body
@@ -730,8 +778,9 @@ def duplicate_patches(repo: Path, union: list, primary: str, timeout: int = 3600
             kept.setdefault(key, []).append((sha, at))
     except RuntimeError:
         near = []
-    res.update(status="checked", duplicates=len(skip) + len(near), exact_duplicates=len(skip),
-               near_duplicates=len(near), _skip=skip + near)
+    res.update(status="checked_partial" if budget_hit else "checked", duplicates=len(skip) + len(near),
+               exact_duplicates=len(skip), near_duplicates=len(near), near_duplicate_budget_hit=budget_hit,
+               near_duplicate_seconds=round(time.time() - t_start, 1), _skip=skip + near)
     return res
 
 
@@ -830,6 +879,59 @@ def make_worktree(repo: Path, out: Path, sha: str, state: dict) -> tuple:
 
 
 SKIP_COMMITS: set = set()  # patch-equivalent copies left out of every count (filled before the history stages)
+LINE_OF: dict = {}  # commit -> branch line (first-parent chain of a tip, measured branch first) for the pace check
+MAX_LINES = 300
+
+
+def shared_history(repo: Path, union: list, others: list) -> dict:
+    """Does an uncounted remote hold most of the counted history, written mostly by other people? That is an engine or
+    template fork (inherited history), not a backup mirror (same people) - a hint to pass --exclude-remote."""
+    res = {"share": None, "flag": False}
+    pos = [x for x in union if not x.startswith("^")]
+    neg = [x[1:] for x in union if x.startswith("^")]
+    try:
+        total = int(git(repo, "rev-list", "--count", *pos, *(["--not", *neg] if neg else [])).strip() or 0)
+    except RuntimeError:
+        return res
+    if not total:
+        return res
+    for r in others:
+        try:
+            inside = set(git(repo, "rev-list", *pos, *(["--not", *neg] if neg else [])).split())
+            theirs = set(git(repo, "rev-list", f"--remotes={r}").split())
+        except RuntimeError:
+            continue
+        both = inside & theirs
+        share = len(both) / total
+        res["share"] = round(max(res["share"] or 0, share), 3)
+        own = inside - theirs
+        if share <= 0.5 or not own:
+            continue  # a mirror holds everything and the studio wrote nothing apart from it: same people, nothing to do
+        def authors(shas):
+            try:
+                raw = git(repo, "show", "-s", "--format=%ae", *sorted(shas)[:2000])
+            except RuntimeError:
+                return set()
+            return {x.strip().lower() for x in raw.splitlines() if x.strip()}
+        a_both, a_own = authors(both), authors(own)
+        if a_both and len(a_both & a_own) / len(a_both) < 0.5:
+            res["flag"] = True
+    return res
+
+
+def branch_lines(repo: Path, primary, tips: list) -> dict:
+    """Each commit's branch line: the first-parent chain of the measured branch first, then of every other tip (most
+    commits first). Commits only reachable through a merge belong to the line that merged them (no line: 0)."""
+    order = ([primary] if primary else []) + [t["sha"] for t in sorted(tips, key=lambda t: -(t.get("commits") or 0))
+                                             if t["sha"] != primary]
+    line_of = {}
+    for i, tip in enumerate(order[:MAX_LINES], start=1):
+        try:
+            for sha in git(repo, "rev-list", "--first-parent", tip).split():
+                line_of.setdefault(sha, i)
+        except RuntimeError:
+            continue
+    return line_of
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 
@@ -2282,16 +2384,17 @@ def stage_ai(repo: Path, rev: list, pathspec: list, cutoff: str, cutoff_early: s
             person = ident_root[ident]
         day = local[:10] if re.match(r"^\d{4}-\d{2}-\d{2}", local or "") else iso_day(ts)
         commits.append((sha, ts, day, person, len(parents.split()) > 1, bot, marks))
-    # pace: non-merge commits per merged person per local day
+    # pace: non-merge commits per merged person per local day per branch line (a port of the same day's work to a
+    # platform branch is another line, so edited ports never add up to a high-pace day; one line keeps old behaviour)
     pday = Counter()
     for sha, ts, day, person, merge, bot, marks in commits:
         if person is not None and not merge:
-            pday[(find(person), day)] += 1
+            pday[(find(person), day, LINE_OF.get(sha, 0))] += 1
     high_days = {k for k, n in pday.items() if n > threshold}
     month_counts, month_high = defaultdict(list), Counter()
-    for (p, day), n in pday.items():
+    for (p, day, _ln), n in pday.items():
         month_counts[day[:7]].append(n)
-        month_high[day[:7]] += (p, day) in high_days
+        month_high[day[:7]] += (p, day, _ln) in high_days
     buckets = {b: Counter() for b in BUCKETS}
     by_sha = {}
     per_month = defaultdict(Counter)
@@ -2300,7 +2403,7 @@ def stage_ai(repo: Path, rev: list, pathspec: list, cutoff: str, cutoff_early: s
     n = marked_n = high_n = high_only_n = 0
     for sha, ts, day, person, merge, bot, marks in commits:
         n += 1
-        high = person is not None and (find(person), day) in high_days
+        high = person is not None and (find(person), day, LINE_OF.get(sha, 0)) in high_days
         marked = bool(marks)
         kinds.update(marks)
         marked_n += marked
@@ -2378,7 +2481,7 @@ def stage_ai(repo: Path, rev: list, pathspec: list, cutoff: str, cutoff_early: s
         "high_pace_only_commits": high_only_n, "high_pace_only_share": share(high_only_n),
         "marks_by_kind": {k: kinds.get(k, 0) for k in AI_MARK_KINDS},
         "pace": dict(pace_stats(list(pday.values())), threshold=threshold, high_pace_person_days=len(high_days),
-                     people=len({p for p, _ in pday})),
+                     people=len({k[0] for k in pday}), branch_lines=len({k[2] for k in pday}) or None),
         "first_ai_mark": first["ai_mark"], "first_config_file": first_cfg, "first_high_pace_day": first["high_pace_day"],
         "first_signal": min(signals) if signals else None,
         "config_files": dict(sorted(cfg.items())),
@@ -3546,7 +3649,7 @@ def task_block(sig: dict | None, reason: str = "not run in simple mode") -> dict
 STATUS_REASONS = ("simple_mode", "not_a_git_repository", "no_commits", "shallow_clone", "census_not_run",
                   "task_mining_skipped", "build_failed", "build_environment_missing", "build_timed_out",
                   "build_unsupported", "code_age_partial", "code_age_not_run", "sync_failed", "tree_not_primary",
-                  "census_sentences_dropped")
+                  "census_sentences_dropped", "uncounted_remote_shares_history")
 BUILD_REASON = {"build_failed": "build_failed", "environment_missing": "build_environment_missing",
                 "timed_out": "build_timed_out", "unsupported": "build_unsupported"}
 
@@ -3617,15 +3720,19 @@ PERSON_PAIR_RX = re.compile(r"\b[A-Z][a-z]{1,20}\.? [A-Z][a-z]{1,20}\b|\b[A-Z]\.
 # Common given names: a single lowercase word counts as a person only when it is one of these (or a word of an author's
 # name) AND something marks it as a person: "by x", "credit: x", "thanks to x", a role word before it, "x's", or
 # "x fixed / wrote / rewrote / built ...". Ordinary words ("physics and rendering code", "run by jenkins") never match.
-GIVEN_NAMES = set("""aarav aarti abhi abhishek aditi aditya ahmed ajay akash akshay alex alice amar amit amy ana anand
-andrea andrew angela anil anita anjali ankit ankur anna anne anuj arjun arun asha ashish ashok ben bob brian carlos
-carol chen chris daniel david deepak dev devi diego divya emily emma eric fatima gaurav george grace hannah harry
-hari hiro ivan jack jake james jane jason jay jen jenny jessica jim joe john jose josh juan julia karan karthik kate
-kevin kim kiran krishna kumar laura lee leo li linda lisa lucas lucy manish manoj maria mark mary matt maya mehta
-michael mike mohit mohammed mukesh nadia neha nick nikhil nina nisha omar pablo pooja pradeep prakash priya rahul
-raj rajesh raju ravi rekha ria rita rob rohan rohit sachin sahil sam sameer sana sanjay sara sarah satish shreya
-shubham simran sneha sofia sonia steve sumit sunil suresh tanvi tom tony uma varun vijay vikas vikram vinay vishal
-yash yuki zara zoe""".split())
+GIVEN_NAMES = set("""aarav aarti abhi abhishek abigail aditi aditya ahmed aisha aishwarya ajay akash akhil akshay alex alexei ali alice
+amar amelia amit amy ana anand andrea andrew angela anil anita anja anjali ankit ankur anna anne anuj anushka anya
+arjun arnav arun asha ashok astrid ayesha benjamin bob brian camille carlos carol charlotte chris claire daniel david
+deepak deepika devi dhruv diego divya dmitri elias elijah emily emma eric ethan evelyn fatima fatma felix freya george
+hana hannah hao harper harry haruto hassan henry hiro hong huang hugo hussein hyun ibrahim ingrid irina isabella
+ishaan ivan jacob jake james jane jason jean jen jenny jessica jim jisoo jiwoo joe john jonas jose josh juan julia jun
+kabir karan karthik kate katya kavya kenji kevin khalid kiran krishna kunal lars laura layla liam lin linda ling lisa
+liu logan luc lucas lucy lukas manish manoj maria mariam marie mary mateo matt meera mei mia michael mike min ming
+mohammed mohit mukesh mustafa nadia natasha neha nina nisha noah noor olga oliver olivia omar owen pablo pierre pooja
+pradeep prakash pranav priya priyanka priyanshu radha rahul raj rajesh ravi rekha rishabh rita riya rohan rohit sachin
+sahil sakura sameer samuel sanjay sara sarah satish sebastian seo sergei shalini shreya siddharth simran sneha sofia
+sonia sophia steve sumit sunil suresh sven svetlana swati takeshi tanvi tanya tom tony tushar utkarsh varun vidya
+vijay vikas vikram vinay vishal vivek wang wei william xin yang yash yogesh yuki yusuf zain zainab zara zhang zoe""".split())
 NAME_SIGNAL_RX = re.compile(
     r"\b(?:by|credit(?:s|ed)?(?: to)?:?|thanks to|thank you|courtesy of|with help from)\s+([a-z]{3,14})\b|"
     r"\b(?:lead|owner|artist|designer|developer|programmer|engineer|producer|founder|intern|contractor|freelancer|"
@@ -3641,7 +3748,9 @@ integration data assets art level levels using adding with for from into new old
 separate small large single whole real more less previous later early first last next""".split())
 TAG_KEYS_OPEN = {"engine", "genre", "project", "platform", "platforms", "team", "lang", "language", "studio", "type",
                  "kind", "status", "stage", "year", "store", "region", "product", "game", "title", "series", "tech",
-                 "framework", "client", "category"}
+                 "framework", "category", "tool", "tools", "software", "app", "service", "pipeline", "library", "sdk"}
+PERSON_TAG_KEYS = {"by", "owner", "lead", "credit", "credits", "author", "client", "contact", "maintainer", "artist",
+                   "designer", "developer", "dev", "person", "who"}
 KEY_RX = re.compile(r"^[a-z0-9_]+$|^\d{4}(-\d{2})?$")
 
 
@@ -3741,7 +3850,10 @@ def text_problems(path: str, v: str, deny: set, check_names: bool = True) -> lis
             out.append(f"{path}: contains an author name or email from the history")
         if path.startswith("tags"):
             key, sep, val = v.partition(":")
-            if not (sep and key.strip().lower() in TAG_KEYS_OPEN):
+            if sep and key.strip().lower() in PERSON_TAG_KEYS and (PERSON_PAIR_RX.search(val) or
+                                                                     re.search(r"[a-z]{2,}\s+[a-z]{2,}", val.lower())):
+                out.append(f"{path}: looks like a person's name")  # owner:/client:/by: a first and last name
+            elif not (sep and key.strip().lower() in TAG_KEYS_OPEN):
                 # an open-vocabulary key (owner:, by:, lead:) or a bare tag: a person's name is not allowed
                 if person_like(val if sep else v, extra=set(), loose=True):
                     out.append(f"{path}: looks like a person's name")
@@ -4106,6 +4218,10 @@ def render_report(doc: dict) -> str:
                    "failed": "_Sync failed (offline or no access): local branches measured as they are; the remote may hold more._",
                    "no_remote": "_No remote configured: local branches measured as they are._",
                    "skipped": "_Sync skipped (--no-sync): local branches measured as they are._"}.get(sy.get("status"), "")]
+    if "uncounted_remote_shares_history" in (doc.get("status_reasons") or []):
+        L += ["", f"_A remote that is not counted holds {sy.get('uncounted_remote_shared_share', 0):.0%} of the counted history, "
+                  "written mostly by other people: this looks like an engine or template fork. If that history was inherited, "
+                  "re-run with --exclude-remote <that remote>._"]
     if br.get("tree_measured_on") == "measured_branch_worktree":
         L += ["", f"_Files and lines were measured on the {'remote default branch' if br.get('measured_branch_reason') == 'remote_default' else 'branch with the most source'} "
                   f"({fmt(br.get('measured_branch_commits'))} commits), not the checked-out one ({fmt(br.get('head_commits'))}); "
@@ -4117,6 +4233,9 @@ def render_report(doc: dict) -> str:
     if dp.get("duplicates"):
         L += ["", f"_{fmt(dp['duplicates'])} commits are copies of changes already counted (cherry-picks to platform branches, "
                   "rebases) and are counted once._"]
+    if dp.get("near_duplicate_budget_hit"):
+        L += ["", f"_The copy check stopped at its time limit ({fmt(dp.get('near_duplicate_seconds'))} s): some edited copies may be "
+                  "counted twice. Re-run with MEASURE_CODE_NEAR_DUP_SECONDS set higher._"]
     if br.get("lfs") in ("pull_failed", "git_lfs_missing"):
         L += ["", "_LFS files of the measured branch could not be fetched, so engine content and Blueprint counts are incomplete._"]
     dc = doc.get("date_check") or {}
@@ -4542,6 +4661,11 @@ def main(argv=None) -> int:
     if state["is_git"]:
         cleanup_worktrees(repo, out)
         counted, remotes, remote_why = counted_remotes(repo, [r for r in a.remote if r not in a.exclude_remote])
+        unknown = sorted(set(a.exclude_remote) - set(remotes))
+        if unknown:
+            log(f"refused: --exclude-remote names no remote of this repository ({len(unknown)} unknown); "
+                f"its remotes are listed by `git remote`")
+            return 2
         counted = [r for r in counted if r not in a.exclude_remote] or counted
         sync = sync_repo(repo, not a.no_sync, counted, remotes)
         sync["remote_choice"] = remote_why
@@ -4564,6 +4688,10 @@ def main(argv=None) -> int:
                                                               *[f"--remotes={r}" for r in others], "--not", *union).strip() or 0)
             except RuntimeError:
                 sync["other_remotes_extra_commits"] = None
+            sh = shared_history(repo, union, others)
+            sync["uncounted_remote_shared_share"] = sh["share"]
+            if sh["flag"]:
+                reasons.append("uncounted_remote_shares_history")
         tips = branch_tips(repo, counted, head_sha, pathspec)
         def contains(anc, desc):
             return subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", anc, desc],
@@ -4592,6 +4720,8 @@ def main(argv=None) -> int:
         if a.ref == "all" or a.all_refs:
             dupres = duplicate_patches(repo, union, primary or head_sha)
             SKIP_COMMITS.update(dupres.pop("_skip"))
+        LINE_OF.clear()
+        LINE_OF.update(branch_lines(repo, primary or head_sha, tips))
         tip_counts = {t["sha"]: t["commits"] for t in tips}
         branches_block = {"branch_tips": len(tips), "tree_measured_on": tree_on, "measured_branch_reason": primary_why,
                           "measured_branch_commits": tip_counts.get(primary), "head_commits": tip_counts.get(head_sha),
