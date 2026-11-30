@@ -60,7 +60,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 TOOL = "measure-code"
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 SCHEMA = "october.measure/v1"
 SKETCH_K = 256
 TASK_KINDS = ("bugfix", "feature", "restructure", "exploratory")
@@ -350,19 +350,158 @@ def repo_state(repo: Path) -> dict:
     return st
 
 
+ALL_REFS = ("--branches", "--remotes", "--tags")
+
+
+def sync_repo(repo: Path, enabled: bool, timeout: int = 3600) -> dict:
+    """Bring the local copy up to date before measuring: fetch every branch and tag from every remote (whatever refspec
+    the clone was made with, so single-branch clones get all branches) and unshallow a shallow clone. Only refs and
+    objects change; the working tree, the checked-out branch and local commits are never touched. Nothing is pushed."""
+    out = {"status": "skipped", "remotes": 0, "remotes_fetched": 0, "was_shallow": False, "unshallowed": False,
+           "commits_before": None, "commits_after": None, "commits_fetched": None, "local_branches_behind_remote": None,
+           "note": None}
+    def total():
+        try:
+            return int(git(repo, "rev-list", "--count", *ALL_REFS).strip() or 0)
+        except RuntimeError:
+            return None
+    try:
+        out["was_shallow"] = git(repo, "rev-parse", "--is-shallow-repository").strip() == "true"
+    except RuntimeError:
+        pass
+    if not enabled:
+        out["note"] = "--no-sync: local refs measured as they are; they may be behind the remote"
+        return out
+    try:
+        remotes = [r for r in git(repo, "remote").split() if r]
+    except RuntimeError:
+        remotes = []
+    out["remotes"] = len(remotes)
+    if not remotes:
+        out["status"] = "no_remote"
+        out["note"] = "no remote configured: local branches measured as they are"
+        return out
+    out["commits_before"] = total()
+    for r in remotes:
+        args = ["fetch", "--prune", "--tags", "--no-recurse-submodules", "--quiet"]
+        if out["was_shallow"] and not out["unshallowed"]:
+            args.append("--unshallow")
+        args += [r, f"+refs/heads/*:refs/remotes/{r}/*"]
+        try:
+            git(repo, *args, timeout=timeout)
+            out["remotes_fetched"] += 1
+            if "--unshallow" in args:
+                out["unshallowed"] = True
+        except (RuntimeError, subprocess.TimeoutExpired):
+            if "--unshallow" in args:  # a remote that is not the clone source may refuse --unshallow; try plain
+                try:
+                    git(repo, *[x for x in args if x != "--unshallow"], timeout=timeout)
+                    out["remotes_fetched"] += 1
+                except (RuntimeError, subprocess.TimeoutExpired):
+                    pass
+    out["commits_after"] = total()
+    if out["commits_before"] is not None and out["commits_after"] is not None:
+        out["commits_fetched"] = max(0, out["commits_after"] - out["commits_before"])
+    try:
+        track = git(repo, "for-each-ref", "--format=%(upstream:track)", "refs/heads")
+        out["local_branches_behind_remote"] = sum(1 for t in track.splitlines() if "behind" in t)
+    except RuntimeError:
+        pass
+    out["status"] = "fetched" if out["remotes_fetched"] == len(remotes) else ("partly_fetched" if out["remotes_fetched"] else "failed")
+    if out["status"] != "fetched":
+        out["note"] = "a remote could not be reached (offline, no access or no credentials): the remote may hold commits not measured"
+    return out
+
+
+def branch_tips(repo: Path) -> list:
+    """Distinct commit tips of local and remote-tracking branches, with commit counts (no names kept)."""
+    try:
+        raw = git(repo, "for-each-ref", "--format=%(objectname) %(objecttype) %(refname)", "refs/heads", "refs/remotes")
+    except RuntimeError:
+        return []
+    tips = {}
+    for line in raw.splitlines():
+        sha, typ, name = (line.split(" ", 2) + ["", ""])[:3]
+        if typ != "commit" or name.endswith("/HEAD") or sha in tips:
+            continue
+        try:
+            n = int(git(repo, "rev-list", "--count", sha).strip() or 0)
+        except RuntimeError:
+            n = 0
+        tips[sha] = n
+    return [{"sha": k, "commits": v} for k, v in tips.items()]
+
+
+def pick_primary(repo: Path, head_sha: str | None) -> tuple:
+    """The branch whose tree is measured: the tip with the most commits (HEAD wins ties). Fixes an empty 'main' next to
+    a full 'master', and a checkout that is behind its remote."""
+    tips = branch_tips(repo)
+    if not tips:
+        return head_sha, tips
+    best = max(tips, key=lambda t: (t["commits"], t["sha"] == head_sha))
+    return best["sha"], tips
+
+
+def other_branches(repo: Path, primary: str, tips: list, max_branches: int = 60) -> dict:
+    """Work that lives only on other branches (platform ports, console branches): per branch, commits not in the
+    measured branch and source lines added since the branch point (third-party, generated and test files left out)."""
+    rows = []
+    for t in sorted(tips, key=lambda t: -t["commits"]):
+        if t["sha"] == primary:
+            continue
+        try:
+            only = int(git(repo, "rev-list", "--count", f"{primary}..{t['sha']}").strip() or 0)
+        except RuntimeError:
+            continue
+        if only == 0:
+            continue
+        row = {"commits_not_in_measured_branch": only, "source_lines_added": None, "last_commit": None}
+        if len(rows) < max_branches:
+            try:
+                try:
+                    base = git(repo, "merge-base", primary, t["sha"]).strip()
+                except RuntimeError:  # unrelated history (an orphan branch): everything on it is its own
+                    base = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+                added = 0
+                for line in git(repo, "diff", "--numstat", "--no-renames", base, t["sha"], timeout=1800).splitlines():
+                    a_, _, rest = line.partition("\t")
+                    path = rest.partition("\t")[2]
+                    if a_.isdigit() and Path(path).suffix.lower() in LANG_BY_EXT and not vendor_kind(path) and not is_test_path(path):
+                        added += int(a_)
+                row["source_lines_added"] = added
+            except (RuntimeError, subprocess.TimeoutExpired):
+                pass
+        try:
+            row["last_commit"] = iso_day(int(git(repo, "log", "-1", "--format=%ct", t["sha"]).strip()))
+        except (RuntimeError, ValueError):
+            pass
+        rows.append(row)
+    try:
+        only_total = int(git(repo, "rev-list", "--count", "--branches", "--remotes", "--not", primary).strip() or 0)
+    except RuntimeError:
+        only_total = None
+    lines = [r["source_lines_added"] for r in rows if r["source_lines_added"] is not None]
+    return {"branches_with_own_work": len(rows), "commits_only_on_other_branches": only_total,
+            "source_lines_added_on_other_branches": sum(lines) if rows else 0,
+            "source_lines_label": "estimated", "source_lines_method":
+                "per branch: lines added in source files since its branch point with the measured branch (git diff --numstat), "
+                "third-party, generated and test files left out; branches may overlap, so the sum is an upper estimate",
+            "per_branch": rows}
+
+
 def choose_ref(repo: Path, policy: str, pathspec: list, max_refs: int = 200) -> dict:
     """Find where the real history lives. Counts commits on HEAD and on every local and remote branch
     (no names are kept). policy auto measures the deepest branch when it is clearly deeper than HEAD."""
-    def count(rev):
+    def count(*rev):
         try:
-            return int(git(repo, "rev-list", "--count", rev, *pathspec).strip() or 0)
+            return int(git(repo, "rev-list", "--count", *rev, *pathspec).strip() or 0)
         except RuntimeError:
             return 0
     head = count("HEAD")
     out = {"policy": policy, "refs_considered": 0, "head_commits": head, "deepest_ref_commits": head,
            "measured": "head", "measured_commits": head, "_rev": ["HEAD"]}
     if policy == "all":
-        out.update(measured="all_refs", _rev=["--all"], measured_commits=count("--all"))
+        out.update(measured="all_refs", _rev=list(ALL_REFS), measured_commits=count(*ALL_REFS))
         return out
     try:
         raw = git(repo, "for-each-ref", "--sort=-committerdate", "--format=%(objectname) %(objecttype)", "refs/heads", "refs/remotes")
@@ -2978,7 +3117,7 @@ def task_block(sig: dict | None, reason: str = "not run in simple mode") -> dict
 # (the default --build detect) is not one of them; it is recorded as status_info.build = "not_requested".
 STATUS_REASONS = ("simple_mode", "not_a_git_repository", "no_commits", "shallow_clone", "census_not_run",
                   "task_mining_skipped", "build_failed", "build_environment_missing", "build_timed_out",
-                  "build_unsupported", "code_age_partial", "code_age_not_run")
+                  "build_unsupported", "code_age_partial", "code_age_not_run", "sync_failed")
 BUILD_REASON = {"build_failed": "build_failed", "environment_missing": "build_environment_missing",
                 "timed_out": "build_timed_out", "unsupported": "build_unsupported"}
 
@@ -3009,7 +3148,7 @@ STRING_FIELDS = [re.compile(p) for p in (
     r"^schema$", r"^kind$", r"^tool$", r"^tool_version$", r"^mode$", r"^status$", r"^status_reasons\[\d+\]$", r"^skip_reason$",
     r"^status_info\.\w+$", r"^dream\.(title|status|text|basis|skip_reason)$",
     r"^measured_at$", r"^label$", r"^tags\[\d+\]$", r"^cutoff$", r"^span\.(first|last)$", r"^git\.(first|last)_commit$",
-    r"^git\.history_note$", r"^history_ref\.(policy|measured)$",
+    r"^git\.history_note$", r"^history_ref\.(policy|measured)$", r"^sync\.(status|note)$", r"^branches\.(tree_measured_on|source_lines_label|source_lines_method)$", r"^branches\.per_branch\[\d+\]\.last_commit$",
     r"^fingerprints\.\w+\[\d+\]$", r"^tree\.(mode_note|code_lines_definition)$", r"^lanes\.\w+$", r"^tests\.frameworks\[\d+\]$",
     r"^build\.(level|build_systems\[\d+\]|engine|engine_version|host_os|reason|status|failure_class)$",
     r"^build\.roots\[\d+\]\.(runner|status|failure_class)$",
@@ -3382,6 +3521,21 @@ def render_report(doc: dict) -> str:
     if g.get("history_note"):
         L += ["", f"_History: {g['history_note']}._"]
     ref = doc.get("history_ref") or {}
+    sy, br = doc.get("sync") or {}, doc.get("branches") or {}
+    if sy:
+        L += ["", {"fetched": f"_Synced with the remote first: every branch and tag fetched ({fmt(sy.get('commits_fetched'))} commits were "
+                              f"missing locally){', shallow clone completed' if sy.get('unshallowed') else ''}._",
+                   "partly_fetched": "_Sync: some remotes could not be reached; the remote may hold commits not measured._",
+                   "failed": "_Sync failed (offline or no access): local branches measured as they are; the remote may hold more._",
+                   "no_remote": "_No remote configured: local branches measured as they are._",
+                   "skipped": "_Sync skipped (--no-sync): local branches measured as they are._"}.get(sy.get("status"), "")]
+    if br.get("head_was_not_the_fullest_branch") and br.get("tree_measured_on") == "primary_branch_worktree":
+        L += ["", f"_Files and lines were measured on the branch with the most commits ({fmt(br.get('measured_branch_commits'))}), "
+                  f"not the checked-out one ({fmt(br.get('head_commits'))})._"]
+    if br.get("branches_with_own_work"):
+        L += ["", f"_{fmt(br['branches_with_own_work'])} other branches hold work not on the measured branch: "
+                  f"{fmt(br.get('commits_only_on_other_branches'))} commits and about {fmt(br.get('source_lines_added_on_other_branches'))} "
+                  f"source lines added (estimated; platform ports and similar). Commits on every branch are in the history counts._"]
     if ref.get("measured") == "deepest_branch":
         L += ["", f"_History was measured on the deepest branch ({fmt(ref['measured_commits'])} commits) because HEAD holds only "
                   f"{fmt(ref['head_commits'])}. Lines of code and tests describe the checked-out tree; check that branch out to measure its tree._"]
@@ -3609,7 +3763,7 @@ def verify(claimed_path: Path, repo: Path, a) -> int:
     try:
         argv = [str(repo), "--out", str(tmp / "out"), "--mode", claimed.get("mode", "full"), "--cutoff", claimed.get("cutoff", "2025-01-01"),
                 "--cutoff-early", claimed.get("cutoff_early") or "2022-11-30",
-                "--label", claimed.get("label") or "verify", "--build", "detect", "--force",
+                "--label", claimed.get("label") or "verify", "--build", "detect", "--force", "--no-sync",
                 "--blame-seconds", str((claimed.get("code_age") or {}).get("budget_seconds") or 0)]
         cb_ = claimed.get("commit_buckets") or {}
         if cb_.get("ai_from"):
@@ -3696,9 +3850,16 @@ def main(argv=None) -> int:
                     help="also count Perforce history read-only for this depot path or stream (repeatable; contacts the "
                          "configured Perforce server with the user's login; each changelist counted once)")
     ap.add_argument("--project-type", choices=PROJECT_TYPES, help="self-reported project type for the code table")
-    ap.add_argument("--ref", choices=["auto", "head"], default="auto",
-                    help="auto (default) = measure history on the deepest branch when it is clearly deeper than HEAD; head = HEAD only")
-    ap.add_argument("--all-refs", action="store_true", help="count the union of every branch and tag")
+    ap.add_argument("--ref", choices=["all", "auto", "head"], default="all",
+                    help="all (default) = history is the union of every local branch, remote branch and tag, each commit once; "
+                         "auto = the deepest single branch; head = HEAD only")
+    ap.add_argument("--all-refs", action="store_true", help="same as --ref all (kept for older runbooks)")
+    ap.add_argument("--no-sync", action="store_true",
+                    help="do not fetch from the remote first (offline runs); by default every branch and tag is fetched and a "
+                         "shallow clone is unshallowed before measuring (refs only: the working tree is never changed)")
+    ap.add_argument("--tree", choices=["primary", "head"], default="primary",
+                    help="primary (default) = measure the files of the branch with the most commits, in a temporary worktree "
+                         "when it is not the checkout; head = the checked-out files")
     ap.add_argument("--sample-files", type=int, default=400, help="simple mode: source files to read")
     ap.add_argument("--build", choices=["detect", "discover", "full"], default="detect",
                     help="full mode: detect = read manifests (default); discover = build and list tests; full = build and run tests. "
@@ -3758,6 +3919,47 @@ def main(argv=None) -> int:
     lanes, reasons, info = {}, [], {}
     ppl = aires = None
     state = repo_state(repo)
+    label_default = repo.name
+    sync = None
+    branches_block = None
+    if state["is_git"] and not state["subtree"]:
+        sync = sync_repo(repo, not a.no_sync)
+        if sync["status"] in ("failed", "partly_fetched"):
+            reasons.append("sync_failed")
+        state = repo_state(repo)
+        try:
+            head_sha = git(repo, "rev-parse", "HEAD").strip() if state["has_commits"] else None
+        except RuntimeError:
+            head_sha = None
+        primary, tips = pick_primary(repo, head_sha)
+        tree_on = "head"
+        if primary and primary != head_sha and a.tree == "primary":
+            wt = out / ".state" / f"worktree-{primary[:12]}"
+            if not (wt / ".git").exists():
+                if wt.exists():
+                    shutil.rmtree(wt, ignore_errors=True)
+                wt.parent.mkdir(parents=True, exist_ok=True)
+                env_ = {**GIT_ENV, "GIT_LFS_SKIP_SMUDGE": "1"}
+                r_ = subprocess.run(["git", "-C", str(repo), "worktree", "add", "--detach", "--force", str(wt), primary],
+                                    capture_output=True, env=env_, timeout=7200)
+                if r_.returncode != 0:
+                    wt = None
+            if wt:
+                orig = repo
+                import atexit
+                atexit.register(lambda: subprocess.run(["git", "-C", str(orig), "worktree", "remove", "--force", str(wt)],
+                                                       capture_output=True, env=GIT_ENV))
+                repo = wt
+                tree_on = "primary_branch_worktree"
+                state = repo_state(repo)
+        elif primary and primary != head_sha:
+            tree_on = "head (--tree head; a branch with more commits exists)"
+        tip_counts = {t["sha"]: t["commits"] for t in tips}
+        branches_block = {"branch_tips": len(tips), "tree_measured_on": tree_on,
+                          "measured_branch_commits": tip_counts.get(primary), "head_commits": tip_counts.get(head_sha),
+                          "head_was_not_the_fullest_branch": bool(primary and head_sha and primary != head_sha)}
+        if primary:
+            branches_block.update(other_branches(orig if tree_on == "primary_branch_worktree" else repo, primary, tips))
     pathspec = ["--", "."] if state["subtree"] else []
     ref = None
     head_fp = measured_fp = None
@@ -3784,7 +3986,7 @@ def main(argv=None) -> int:
             lanes["ai_check"] = "every commit: trailers, agent accounts, marker lines, AI config files and pace"
         try:
             head_fp = h("head:" + git(repo, "rev-parse", "HEAD").strip(), 32)
-            measured_fp = h("head:" + git(repo, "rev-parse", ref["_rev"][0]).strip(), 32) if ref["_rev"][0] != "--all" else None
+            measured_fp = h("head:" + git(repo, "rev-parse", ref["_rev"][0]).strip(), 32) if not ref["_rev"][0].startswith("--") else None
         except RuntimeError:
             pass
     tree = st.run("tree", lambda: stage_tree(repo, a.sample_files if simple else None))
@@ -3863,9 +4065,9 @@ def main(argv=None) -> int:
         "status": status, "estimate": simple, "status_reasons": reasons, "skip_reason": reasons[0] if reasons else None,
         "status_info": info,
         "measured_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "label": a.label or repo.name, "tags": a.tag, "cutoff": a.cutoff,
+        "label": a.label or label_default, "tags": a.tag, "cutoff": a.cutoff,
         "span": {"first": gitres["first_commit"], "last": gitres["last_commit"]},
-        "lanes": lanes, "history_ref": ref_block,
+        "lanes": lanes, "history_ref": ref_block, "sync": sync, "branches": branches_block,
         "fingerprints": dict(gitres["_fingerprints"], content_sketch=tree["_content_sketch"]),
         "git": {k: v for k, v in gitres.items() if not k.startswith("_")},
         "tree": {k: v for k, v in tree.items() if not k.startswith("_")},

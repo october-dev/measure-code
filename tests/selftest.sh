@@ -110,23 +110,23 @@ mkdir -p "$WORK/plain/src" && printf 'def f():\n    return 1\n' > "$WORK/plain/s
 "$PY" "$M" "$WORK/plain" --out "$WORK/o-plain" >/dev/null
 "$PY" "$M" "$WORK/plain" --out "$WORK/o-plain-simple" --mode simple >/dev/null
 git clone -q --depth 1 "file://$REPO" "$WORK/shallow"
-"$PY" "$M" "$WORK/shallow" --out "$WORK/o-shallow" >/dev/null
+"$PY" "$M" "$WORK/shallow" --out "$WORK/o-shallow" --no-sync >/dev/null
 
 # Branch selection: the real history lives on a branch that is not checked out.
 B="$WORK/branchy"; mkdir -p "$B" && cd "$B" && git init -q -b old
 for i in $(seq 1 15); do printf "x = $i\n" > "f$i.py"; commit_as "2022-0$(( (i % 9) + 1 ))-01T10:00:00Z" "Dev One" "one@example.com" "step $i"; done
 git checkout -q --orphan main && git rm -rqf . && printf 'y = 1\n' > main.py && commit_as "2025-06-01T10:00:00Z" "Dev One" "one@example.com" "fresh start"
 cd "$WORK"
-"$PY" "$M" "$B" --out "$WORK/o-ref-auto" --mode simple >/dev/null
-"$PY" "$M" "$B" --out "$WORK/o-ref-head" --mode simple --ref head >/dev/null
-"$PY" "$M" "$B" --out "$WORK/o-ref-all" --mode simple --all-refs >/dev/null
+"$PY" "$M" "$B" --out "$WORK/o-ref-auto" --mode simple --tree head --ref auto >/dev/null
+"$PY" "$M" "$B" --out "$WORK/o-ref-head" --mode simple --tree head --ref head >/dev/null
+"$PY" "$M" "$B" --out "$WORK/o-ref-all" --mode simple --tree head --all-refs >/dev/null
 
 "$PY" - "$WORK" "$FIX_SHA" <<'EOF'
 import csv, json, sys, pathlib
 w = pathlib.Path(sys.argv[1])
 load = lambda p: json.loads((w / p / "measure.json").read_text())
 d = load("full")
-assert d["schema"] == "october.measure/v1" and d["kind"] == "code" and d["mode"] == "full" and d["tool_version"] == "0.7.0"
+assert d["schema"] == "october.measure/v1" and d["kind"] == "code" and d["mode"] == "full" and d["tool_version"] == "0.8.0"
 g = d["git"]
 assert g["commits"] == 9 and g["authors_human"] == 4 and g["authors_bot"] == 1, g
 assert g["pre_cutoff_commits"] == 2 and g["history_complete"] is True, g
@@ -707,4 +707,43 @@ assert kinds == [("cocos_engine", "engine", "2.4.11"), ("cocos_native", "native"
 assert all(e["modified_loc"] == 0 for e in c["engine_sources"])
 print("selftest: AI check, pace flags, buckets, --ai-from, engine baseline and Cocos caches OK")
 PYEOF
+
+# 0.8.0: sync with the remote and measure every branch. The remote has an empty 'main' next to a full 'master', plus
+# platform branches; the local copy is a single-branch clone of 'main' that is also behind.
+R="$WORK/remote-src"; mkdir -p "$R" && cd "$R" && git init -q -b master
+for i in $(seq 1 12); do printf "def f$i():\n    return $i\n" > "m$i.py"; commit_as "2023-0$(( (i % 9) + 1 ))-02T10:00:00Z" "Dev One" "one@example.com" "game step $i"; done
+git checkout -q -b console && for i in 1 2 3; do printf "def c$i():\n    return $i\n    # port\n" > "port$i.py"; commit_as "2024-01-0${i}T10:00:00Z" "Dev Two" "two@example.com" "port $i"; done
+git checkout -q master && git checkout -q -b mobile && for i in 1 2; do printf "def mob$i():\n    return $i\n" > "mob$i.py"; commit_as "2024-02-0${i}T10:00:00Z" "Dev Two" "two@example.com" "handheld $i"; done
+git checkout -q --orphan main && git rm -rqf . && printf '# readme\n' > README.md && commit_as "2025-03-01T10:00:00Z" "Dev One" "one@example.com" "empty main"
+git checkout -q master
+cd "$WORK"
+git clone -q --single-branch --branch main "file://$R" "$WORK/clone-main"
+cd "$R" && git checkout -q master && printf "def late():\n    return 0\n" > late.py && commit_as "2024-05-01T10:00:00Z" "Dev One" "one@example.com" "late master commit" && cd "$WORK"
+"$PY" "$M" "$WORK/clone-main" --out "$WORK/o-sync" --mode simple >/dev/null
+"$PY" "$M" "$WORK/clone-main" --out "$WORK/o-nosync-head" --mode simple --no-sync --ref head --tree head --force >/dev/null
+"$PY" - "$WORK" <<'PYEOF2'
+import json, sys, pathlib, subprocess
+w = pathlib.Path(sys.argv[1])
+d = json.loads((w / "o-sync/measure.json").read_text())
+assert d["tool_version"] == "0.8.0"
+s, b, r = d["sync"], d["branches"], d["history_ref"]
+assert s["status"] == "fetched" and s["remotes_fetched"] == 1 and s["commits_fetched"] > 0, s
+assert r["policy"] == "all" and r["measured"] == "all_refs", r
+assert d["git"]["commits"] == 12 + 1 + 3 + 2 + 1, ("union of every branch, each commit once", d["git"]["commits"])
+assert b["head_was_not_the_fullest_branch"] is True and b["tree_measured_on"] == "primary_branch_worktree", b
+assert b["measured_branch_commits"] == 15, ("the branch with the most commits", b)
+assert b["branches_with_own_work"] == 3 and b["commits_only_on_other_branches"] == 2 + 1 + 1, b
+assert b["source_lines_added_on_other_branches"] == 4 + 2 and all(x["source_lines_added"] is not None for x in b["per_branch"]), b
+assert d["tree"]["source_files"] >= 12, ("files of the full branch, not the empty main", d["tree"]["source_files"])
+wt = subprocess.run(["git", "-C", str(w / "clone-main"), "worktree", "list"], capture_output=True, text=True).stdout
+assert len(wt.strip().splitlines()) == 1, ("temporary worktree removed", wt)
+cur = subprocess.run(["git", "-C", str(w / "clone-main"), "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True).stdout.strip()
+assert cur == "main", "the user's checkout is never changed"
+n = json.loads((w / "o-nosync-head/measure.json").read_text())
+assert n["sync"]["status"] == "skipped" and n["history_ref"]["measured"] == "head", n["sync"]
+text = (w / "o-sync/measure.json").read_text() + (w / "o-sync/report.md").read_text()
+for leak in ("port1", "mob1", "master", "Dev Two", "two@example.com", "handheld"):
+    assert leak not in text, leak
+print("selftest: sync, every branch, fullest-branch tree OK")
+PYEOF2
 echo "selftest: passed"

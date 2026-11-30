@@ -40,7 +40,7 @@ python3 $SKILL/scripts/measure_code.py ~/code/my-game \
     --out ./measure-out/game-client --label game-client --tag project:my-game
 ```
 
-Reasons: `simple_mode`, `not_a_git_repository`, `no_commits`, `shallow_clone`, `census_not_run`, `task_mining_skipped`, `build_failed`, `build_environment_missing`, `build_timed_out`, `build_unsupported`, `code_age_partial`, `code_age_not_run`. Failing tests are not a reason: the pass rate is reported, and `tests: some_failed` is recorded as info.
+Reasons: `simple_mode`, `not_a_git_repository`, `no_commits`, `shallow_clone`, `census_not_run`, `task_mining_skipped`, `build_failed`, `build_environment_missing`, `build_timed_out`, `build_unsupported`, `code_age_partial`, `code_age_not_run`, `sync_failed`. Failing tests are not a reason: the pass rate is reported, and `tests: some_failed` is recorded as info.
 
 The build reasons apply only to a build you asked for (`--build discover` or `full`). With the default `--build detect` no build is executed, and that is recorded as info (`status_info: {"build": "not_requested"}`), not as a reason for `partial`. Simple mode is always `estimate`.
 
@@ -66,8 +66,10 @@ Or in your coding agent (Claude Code, Codex, Grok, Hermes ...):
 | `--settle FILE` | none | the studio's answers to the private settling list (Content folders, plugins, files) |
 | `--p4-path PATH` | none | also count Perforce history read-only for this depot path or stream (repeatable; contacts the Perforce server) |
 | `--project-type` | estimated | own_game, client_game, prototype, tool or engine for the code table |
-| `--ref auto\|head` | auto | auto measures history on the deepest branch when it is clearly deeper than HEAD; head = HEAD only |
-| `--all-refs` | off | the union of every branch and tag |
+| `--ref all\|auto\|head` | all | all = the union of every local branch, remote branch and tag, each commit once; auto = the deepest single branch; head = HEAD only |
+| `--all-refs` | off | same as `--ref all` (kept for older runbooks) |
+| `--no-sync` | off | skip the fetch from the remote (by default every branch and tag is fetched and a shallow clone completed first; refs only, the checkout is never changed) |
+| `--tree primary\|head` | primary | primary = measure files on the branch with the most commits (a temporary worktree when it isn't the checkout); head = the checked-out files |
 | `--build detect\|discover\|full` | detect | discover builds each project root and lists tests; full also runs the suites. Both **execute repo code** |
 | `--install` | off | with discover/full: install dependencies from the lockfile first. **Uses the network** and runs install scripts (scratch HOME, credential-like env vars removed) |
 | `--max-roots N` | 3 | project roots the build probe tries, largest first (subfolders included) |
@@ -140,7 +142,7 @@ See [`examples/`](examples/) for output built from **synthetic** data.
 
 | lane | simple | full |
 |---|---|---|
-| history: commits, authors (hashed), dates, months, PRs merged (first-parent), AI co-authored commits, deepest-branch check | yes | yes |
+| history: commits, authors (hashed), dates, months, PRs merged (first-parent), AI co-authored commits; sync with the remote first, every branch counted, files measured on the fullest branch, work only on other branches reported | yes | yes |
 | shallow clone, empty repo, folder without git: flagged, history figures null, status partial | yes | yes |
 | capacity: mineable commits by lines changed, with chore, spread and fake-fix filters; task candidates by kind | - | yes |
 | lines by language, tests, test tools, deterministic logic-depth band | sampled estimate | every file |
