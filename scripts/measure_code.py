@@ -4518,6 +4518,8 @@ def verify(claimed_path: Path, repo: Path, a) -> int:
     print(f"VERIFY {claimed_path.name} against a fresh measurement")
     for k, v in lines:
         print(f"  {k}: {v}")
+    print(f"verify: measure.json sha256 {hashlib.sha256(claimed_path.read_bytes()).hexdigest()}")
+    print(f"verify: payload digest {pv.get('payload_digest')}")
     print("verify: " + ("all stable figures match" if ok else "differences found"))
     return 0 if ok else 1
 
