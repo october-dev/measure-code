@@ -2,7 +2,7 @@
   "schema": "october.measure/v1",
   "kind": "code",
   "tool": "measure-code",
-  "tool_version": "0.8.3",
+  "tool_version": "0.8.4",
   "mode": "full",
   "status": "partial",
   "estimate": false,
@@ -13,7 +13,7 @@
   "status_info": {
     "build": "not_requested"
   },
-  "measured_at": "2026-11-30T13:36:55Z",
+  "measured_at": "2026-11-30T14:15:57Z",
   "label": "starfall-client",
   "tags": [
     "project:starfall"
@@ -58,7 +58,8 @@
     "local_branches_behind_remote": 0,
     "note": "--no-sync: local refs measured as they are; they may be behind the remote",
     "remote_choice": null,
-    "remotes_not_counted": 0
+    "remotes_not_counted": 0,
+    "remotes_excluded": 0
   },
   "branches": {
     "branch_tips": 1,
@@ -1741,7 +1742,7 @@
     "p4_changes": 0,
     "own_files_file": "own_files.sha256.txt",
     "own_files": 55,
-    "salt_fingerprint": "0acba9660aa8",
+    "salt_fingerprint": "477f681d3f64",
     "salt_source": "this run only",
     "hash": "first 16 hex characters of sha256(salt|kind|id); the salt never leaves this machine",
     "label": "verified",
@@ -1751,7 +1752,7 @@
     "head_commit_fingerprint": "2430cef978d6340f6df758ee1f87ea4b",
     "measured_commit_fingerprint": null,
     "tree_commit_fingerprint": "2430cef978d6340f6df758ee1f87ea4b",
-    "scripts_digest": "54588701b2082144c55308959b16bb76",
-    "payload_digest": "ca4801fa60995e79996a1265f43a1706"
+    "scripts_digest": "b951376143cbf999812ef5d9b5642c45",
+    "payload_digest": "089c992687ea6dea2c1a975b8505a1d6"
   }
 }

@@ -1,6 +1,6 @@
 # Code measurement: starfall-client
 
-Measured 2026-11-30 with measure-code 0.8.3, full mode. Counts only: no names, paths or messages.
+Measured 2026-11-30 with measure-code 0.8.4, full mode. Counts only: no names, paths or messages.
 
 **Status: partial** (census_not_run); info: build not_requested
 
@@ -133,7 +133,7 @@ People (merged identities, label estimated): 3 from 3 author identities. Only ha
 
 Commits naming a ticket (label verified): 0 (0.0%); of them fixes 0. Project keys (ABC-123): 0 commits, 0 keys; #123 references: 0 commits, 0 keys. Hashed keys let resolved bugs be linked to fixes.
 
-Commit ids: 240 hashed commit ids in `commits.sha256.txt` and 55 own-code file ids in `own_files.sha256.txt` (salt fingerprint 0acba9660aa8, this run only). A studio counts distinct commits and files across its repos from these lists; they hold hashes only and are safe to send.
+Commit ids: 240 hashed commit ids in `commits.sha256.txt` and 55 own-code file ids in `own_files.sha256.txt` (salt fingerprint 477f681d3f64, this run only). A studio counts distinct commits and files across its repos from these lists; they hold hashes only and are safe to send.
 
 Engine content tracked: uasset 0, umap 0, unity 0, prefab 0, tscn 0.
 
@@ -208,7 +208,7 @@ Per month the same fields are in measure.json (`ai_check.by_month`).
 
 ## Provenance
 
-- head commit fingerprint `2430cef978d6340f6df758ee1f87ea4b`; scripts digest `54588701b2082144c55308959b16bb76`; payload digest `ca4801fa60995e79996a1265f43a1706`
+- head commit fingerprint `2430cef978d6340f6df758ee1f87ea4b`; scripts digest `b951376143cbf999812ef5d9b5642c45`; payload digest `089c992687ea6dea2c1a975b8505a1d6`
 - A buyer can check these numbers on their own copy: `measure_code.py <repo> --verify measure.json`.
 
 ## Caveats

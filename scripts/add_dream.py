@@ -275,6 +275,11 @@ def refresh(out: Path, doc: dict, report: str, a) -> str | None:
 
 
 def main(argv=None) -> int:
+    for _stream in (sys.stdout, sys.stderr):  # never crash on a cp1252 Windows console
+        try:
+            _stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
     ap = argparse.ArgumentParser(description=f"Validate and insert the '{TITLE}' paragraph into {SKILL} output.")
     ap.add_argument("draft", nargs="?", type=Path, help="text file holding the paragraph ('-' reads stdin); keep it outside the repo")
     ap.add_argument("--out", type=Path, required=True, help=f"the output folder holding {TARGET_JSON} and {TARGET_REPORT}")

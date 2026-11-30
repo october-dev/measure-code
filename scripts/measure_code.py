@@ -63,7 +63,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 TOOL = "measure-code"
-VERSION = "0.8.3"
+VERSION = "0.8.4"
 SCHEMA = "october.measure/v1"
 SKETCH_K = 256
 TASK_KINDS = ("bugfix", "feature", "restructure", "exploratory")
@@ -457,15 +457,16 @@ def counted_remotes(repo: Path, extra: list) -> tuple:
     return counted, remotes, why
 
 
-def union_revs(head_sha, counted: list, remotes: list, repo: Path | None = None) -> list:
+def union_revs(head_sha, counted: list, remotes: list, repo: Path | None = None, exclude: list | tuple = ()) -> list:
     """Every local branch, the counted remotes' branches, the checked-out commit (even when detached) and, when every
-    remote is counted, the tags. Each commit once. History that an uncounted remote (an engine's upstream, a fork
-    source) also holds is left out: it was inherited, not written by the studio."""
+    remote is counted, the tags. Each commit once. Other remotes are not counted but never subtracted: a backup mirror,
+    a teammate's fork or the old host shares the studio's own history. Only remotes named with --exclude-remote (an
+    engine's upstream) have the history they hold left out, as inherited rather than written by the studio."""
     revs = ([head_sha] if head_sha else []) + ["--branches"] + [f"--remotes={r}" for r in counted]
     if set(counted) == set(remotes):
         revs.append("--tags")
     if repo is not None:
-        for r in sorted(set(remotes) - set(counted)):
+        for r in sorted(set(exclude) & set(remotes)):
             try:
                 tips = {x for x in git(repo, "for-each-ref", "--format=%(objectname)", f"refs/remotes/{r}").split() if x}
             except RuntimeError:
@@ -672,9 +673,41 @@ def duplicate_patches(repo: Path, union: list, primary: str, timeout: int = 3600
             skip.append(sha)
         else:
             seen.add(p)
-    # near-duplicates: a port that copies a change with a small edit has a different patch id. Same author, same
-    # (non-generic) subject, within 30 days of a commit kept elsewhere, or an explicit cherry-pick trailer, is a copy.
+    # near-duplicates: a port that copies a change with a small edit has a different patch id. A commit is a copy only
+    # with an explicit cherry-pick trailer, or when it has the same author and subject as a kept commit within 30 days
+    # AND touches the same files AND at least 80% of its changed lines match. A repeated subject alone ("Address review
+    # comments" on different files) is never enough.
     near = []
+    sigs = {}
+    def sig(c):
+        if c not in sigs:
+            files, lines = set(), Counter()
+            try:
+                cur = None
+                for ln in git(repo, "show", "--format=", "--no-renames", "--no-color", "--no-ext-diff", "--unified=0", c,
+                              timeout=600).splitlines():
+                    if ln.startswith("+++ ") or ln.startswith("--- "):
+                        pth = ln[4:].strip()
+                        if pth != "/dev/null":
+                            cur = pth[2:] if pth[:2] in ("a/", "b/") else pth
+                            files.add(cur)
+                    elif ln[:1] in "+-" and not ln.startswith(("+++", "---")):
+                        body_ = re.sub(r"\s+", "", ln[1:])
+                        if body_:
+                            lines[(cur, ln[0], body_)] += 1
+            except RuntimeError:
+                pass
+            sigs[c] = (frozenset(files), lines)
+        return sigs[c]
+    def same_change(c1, c2):
+        f1, l1 = sig(c1)
+        f2, l2 = sig(c2)
+        if not f1 or f1 != f2:
+            return False
+        n1, n2 = sum(l1.values()), sum(l2.values())
+        if not n1 and not n2:
+            return True
+        return sum((l1 & l2).values()) >= 0.8 * max(n1, n2)
     try:
         meta = {}
         for rec in git_records(repo, "\x1e", "log", "--no-merges", "--format=%x1e%H%x1f%ae%x1f%at%x1f%s%x1f%b", *union):
@@ -689,12 +722,12 @@ def duplicate_patches(repo: Path, union: list, primary: str, timeout: int = 3600
                 continue
             em, at, subj, body = meta[sha]
             key = (em, re.sub(r"\s+", " ", subj.lower()))
-            generic = len(subj) < 12 or NOISE_RX.search(subj) or not re.search(r"[a-z]{3}", subj.lower())
             if sha not in on_primary and ("cherry picked from commit" in body
-                                          or (not generic and any(abs(at - t) <= 30 * 86400 for t in kept.get(key, ())))):
+                                          or any(abs(at - t) <= 30 * 86400 and same_change(sha, k)
+                                                 for k, t in kept.get(key, ()))):
                 near.append(sha)
                 continue
-            kept.setdefault(key, []).append(at)
+            kept.setdefault(key, []).append((sha, at))
     except RuntimeError:
         near = []
     res.update(status="checked", duplicates=len(skip) + len(near), exact_duplicates=len(skip),
@@ -3135,6 +3168,8 @@ def stage_own_code(repo: Path, studio: list, settle: dict, bp: bool = True, base
             r[3] = None
         elif dec == "excluded":
             r[3] = r[3] or "settled_excluded"
+        if dec in ("own", "excluded") and r[4] and not studio and r[4].lower() != presumed:
+            unsettled_copyright -= 1  # the studio settled this file
     seen = set()
     for r in rows:
         if r[3] is None:
@@ -3237,7 +3272,8 @@ def stage_own_code(repo: Path, studio: list, settle: dict, bp: bool = True, base
     }
     unsettled = {"content_folders": cf_classes.get("unsettled", 0),
                  "plugins": sum(1 for x in plugin_rows if x["class"] == "unsettled_plugin"),
-                 "copyright_holders_presumed": bool(presumed), "foreign_copyright_files": excluded.get("foreign_copyright", {}).get("files", 0),
+                 "copyright_holders_presumed": bool(presumed) and unsettled_copyright > 0,
+                 "foreign_copyright_files": max(0, unsettled_copyright),
                  "non_cpp_code_in_unreal_loc": sum(non_cpp.values())}
     own_plain = sum(r[2] for r in own)
     return {
@@ -3509,7 +3545,8 @@ def task_block(sig: dict | None, reason: str = "not run in simple mode") -> dict
 # (the default --build detect) is not one of them; it is recorded as status_info.build = "not_requested".
 STATUS_REASONS = ("simple_mode", "not_a_git_repository", "no_commits", "shallow_clone", "census_not_run",
                   "task_mining_skipped", "build_failed", "build_environment_missing", "build_timed_out",
-                  "build_unsupported", "code_age_partial", "code_age_not_run", "sync_failed", "tree_not_primary")
+                  "build_unsupported", "code_age_partial", "code_age_not_run", "sync_failed", "tree_not_primary",
+                  "census_sentences_dropped")
 BUILD_REASON = {"build_failed": "build_failed", "environment_missing": "build_environment_missing",
                 "timed_out": "build_timed_out", "unsupported": "build_unsupported"}
 
@@ -3557,7 +3594,7 @@ STRING_FIELDS = [re.compile(p) for p in (
     r"^ticket_refs\.(label|method|key_hashes\[\d+\])$",
     r"^engine_content\.(label|todo|files_label|counter|status|method|partial_reason)$", r"^own_code\.(label|method)$",
     r"^perforce\.(status|label|method|first_change|last_change)$",
-    r"^commit_ids\.(status|reason|file|own_files_file|salt_fingerprint|salt_source|hash|label|method)$",
+    r"^commit_ids\.(status|reason|file|own_files_file|salt_fingerprint|salt_source|hash|label|method|ids_sha256)$",
     r"^code_table\.(project|type|type_label|engine|vcs|primary_language|first_commit|last_commit)$",
     r"^own_code\.engine_sources\[\d+\]\.(kind|folder|upstream_version|version_source|baseline|label|method)$",
     r"^own_code\.own_engine_modifications\.(label|method)$", r"^own_code\.engine_association\.launcher_versions\[\d+\]$",
@@ -3577,17 +3614,34 @@ FILE_NAME_RX = re.compile(r"\b[\w-]+\.(py|js|jsx|ts|tsx|cs|cpp|cc|c|h|hpp|go|rs|
 REL_PATH_RX = re.compile(r"\b[\w.-]+[/\\][\w.-]+[/\\][\w.-]+")
 URL_RX = re.compile(r"\b(?:https?|ssh|git|ftp)://\S+|\bwww\.\S+|\b[\w.-]+@[\w.-]+:[\w./-]+", re.I)
 PERSON_PAIR_RX = re.compile(r"\b[A-Z][a-z]{1,20}\.? [A-Z][a-z]{1,20}\b|\b[A-Z]\. ?[A-Z][a-z]{1,20}\b")
-# a lowercase name after words that introduce people ("led by jane and rahul"); the next word must not be a common word
-PERSON_TRIGGER_RX = re.compile(r"\b(?:led|owned|maintained|written|authored|built|made|designed|coded|created|run|managed|"
-                               r"reviewed|programmed|drawn|composed) by ([a-z]{3,14})\b|\bthanks to ([a-z]{3,14})\b|"
-                               r"\b(?:lead|owner|artist|designer|developer|programmer|engineer|producer|founder|"
-                               r"intern|contractor|freelancer) ([a-z]{3,14})\b|\b([a-z]{3,14}) and ([a-z]{3,14})(?:'s)? (?:team|code|work|branch|port)\b")
+# Common given names: a single lowercase word counts as a person only when it is one of these (or a word of an author's
+# name) AND something marks it as a person: "by x", "credit: x", "thanks to x", a role word before it, "x's", or
+# "x fixed / wrote / rewrote / built ...". Ordinary words ("physics and rendering code", "run by jenkins") never match.
+GIVEN_NAMES = set("""aarav aarti abhi abhishek aditi aditya ahmed ajay akash akshay alex alice amar amit amy ana anand
+andrea andrew angela anil anita anjali ankit ankur anna anne anuj arjun arun asha ashish ashok ben bob brian carlos
+carol chen chris daniel david deepak dev devi diego divya emily emma eric fatima gaurav george grace hannah harry
+hari hiro ivan jack jake james jane jason jay jen jenny jessica jim joe john jose josh juan julia karan karthik kate
+kevin kim kiran krishna kumar laura lee leo li linda lisa lucas lucy manish manoj maria mark mary matt maya mehta
+michael mike mohit mohammed mukesh nadia neha nick nikhil nina nisha omar pablo pooja pradeep prakash priya rahul
+raj rajesh raju ravi rekha ria rita rob rohan rohit sachin sahil sam sameer sana sanjay sara sarah satish shreya
+shubham simran sneha sofia sonia steve sumit sunil suresh tanvi tom tony uma varun vijay vikas vikram vinay vishal
+yash yuki zara zoe""".split())
+NAME_SIGNAL_RX = re.compile(
+    r"\b(?:by|credit(?:s|ed)?(?: to)?:?|thanks to|thank you|courtesy of|with help from)\s+([a-z]{3,14})\b|"
+    r"\b(?:lead|owner|artist|designer|developer|programmer|engineer|producer|founder|intern|contractor|freelancer|"
+    r"animator|modeller|modeler|tester|qa|cto|ceo|manager)\s+([a-z]{3,14})\b|"
+    r"\b([a-z]{3,14})'s\b|"
+    r"\b([a-z]{3,14})\s+(?:fixed|rewrote|wrote|built|made|designed|coded|added|implemented|refactored|owns|owned|led|"
+    r"drew|created|ported|shipped|maintains|maintained)\b")
 NOT_A_NAME = set("""the a an our their his her its this that these those one two each every all both team studio
 engine tool tools script scripts hand hands players player users user people staff someone contractors contributors
 developers designers artists engineers several many most some few others other external outside internal multiple
 default design code game games build builds server client mobile console platform platforms port ports tests test unit
 integration data assets art level levels using adding with for from into new old main core shared same different
 separate small large single whole real more less previous later early first last next""".split())
+TAG_KEYS_OPEN = {"engine", "genre", "project", "platform", "platforms", "team", "lang", "language", "studio", "type",
+                 "kind", "status", "stage", "year", "store", "region", "product", "game", "title", "series", "tech",
+                 "framework", "client", "category"}
 KEY_RX = re.compile(r"^[a-z0-9_]+$|^\d{4}(-\d{2})?$")
 
 
@@ -3600,13 +3654,15 @@ def revalidate_census(census: dict, repo: Path) -> dict:
     spec.loader.exec_module(ac)
     rwords = ac.repo_words(repo)
     dropped = 0
-    toks = name_tokens(author_denylist(repo))
+    deny = author_denylist(repo)
+    toks = name_tokens(deny)
+    full = full_names(deny)
 
     def ok(t):
         nonlocal dropped
-        good = (isinstance(t, str) and ac.check(t, rwords) is None and not SECRET_RX.search(t) and not person_like(t)
-                and not URL_RX.search(t) and not ABS_PATH_RX.search(t) and not EMAIL_RX.search(t)
-                and not any(re.search(r"(?<![a-z])" + re.escape(w) + r"(?![a-z])", t.lower()) for w in toks))
+        good = (isinstance(t, str) and ac.check(t, rwords) is None and not SECRET_RX.search(t)
+                and not person_like(t, toks) and not URL_RX.search(t) and not ABS_PATH_RX.search(t)
+                and not EMAIL_RX.search(t) and not any(has_phrase(t, n) for n in full))
         dropped += not good
         return good
     if not isinstance(census, dict):
@@ -3625,7 +3681,7 @@ def revalidate_census(census: dict, repo: Path) -> dict:
                                 for k, v in census["categories"].items() if KEY_RX.match(str(k))}
     for k in ("reviewer", "model", "weights_version"):
         v = census.get(k)
-        if v is not None and (not isinstance(v, str) or len(v) > 60 or not re.match(r"^[A-Za-z0-9 ._:+()-]*$", v)):
+        if v is not None and (not isinstance(v, str) or len(v) > 60 or not re.match(r"^[A-Za-z0-9 ._:+()/-]*$", v) or ABS_PATH_RX.search(v)):
             census[k] = None
             dropped += 1
     census["revalidated_dropped"] = dropped
@@ -3681,20 +3737,43 @@ def text_problems(path: str, v: str, deny: set, check_names: bool = True) -> lis
             out.append(f"{path}: looks like a file name or path")
         if URL_RX.search(v):
             out.append(f"{path}: looks like a URL or remote address")
-        low = v.lower()
-        if check_names and any(re.search(r"(?<![a-z0-9])" + re.escape(d) + r"(?![a-z0-9])", low) for d in deny):
+        if check_names and any(has_phrase(v, d) for d in deny if " " in d or "@" in d or len(d) >= 6):
             out.append(f"{path}: contains an author name or email from the history")
-        if path.startswith("tags") and PERSON_PAIR_RX.search(v.partition(":")[2] or v):
-            out.append(f"{path}: looks like a person's name")
-        if person_like(v):
+        if path.startswith("tags"):
+            key, sep, val = v.partition(":")
+            if not (sep and key.strip().lower() in TAG_KEYS_OPEN):
+                # an open-vocabulary key (owner:, by:, lead:) or a bare tag: a person's name is not allowed
+                if person_like(val if sep else v, extra=set(), loose=True):
+                    out.append(f"{path}: looks like a person's name")
+        elif person_like(v, name_tokens(deny)):
             out.append(f"{path}: looks like a person's name")
     return out
 
 
-def person_like(v: str) -> bool:
-    """A lowercase given name introduced as a person ("led by jane", "artist rahul", "jane and rahul's branch")."""
-    for m in PERSON_TRIGGER_RX.finditer(v.lower()):
-        if any(g and g not in NOT_A_NAME for g in m.groups()):
+def has_phrase(text: str, phrase: str) -> bool:
+    return bool(re.search(r"(?<![a-z0-9])" + re.escape(phrase.lower()) + r"(?![a-z0-9])", text.lower()))
+
+
+def full_names(deny: set) -> set:
+    """Authors' names as whole phrases (first and last name together), lowercased."""
+    return {d.lower() for d in deny if "@" not in d and " " in d.strip() and len(d) >= 5}
+
+
+def person_like(v: str, extra: set | None = None, loose: bool = False) -> bool:
+    """A person's name in free text. A word counts as a name when it is a common given name or a word of an author's
+    name (`extra`) AND something marks it as a person ("by jane", "credit: rahul", "artist rahul", "jane's", "jane
+    fixed"). `loose` (tag values after an open key such as owner:) also flags a bare given name followed by another
+    word ("jane roe") and a capitalised first and last name."""
+    names = GIVEN_NAMES | set(extra or ())
+    low = v.lower()
+    for m in NAME_SIGNAL_RX.finditer(low):
+        if any(g and g in names and g not in NOT_A_NAME for g in m.groups()):
+            return True
+    if loose:
+        if PERSON_PAIR_RX.search(v):
+            return True
+        ws = re.findall(r"[a-z]+", low)
+        if any(w in GIVEN_NAMES for w in ws):
             return True
     return False
 
@@ -4335,6 +4414,11 @@ CENSUS_WEIGHTS = {"complex_logic": 3.0, "substantial_features": 2.5, "work_units
 
 
 def main(argv=None) -> int:
+    for _stream in (sys.stdout, sys.stderr):  # a Windows console in cp1252 must never crash a run on a character
+        try:
+            _stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
     ap = argparse.ArgumentParser(description="Measure one git repository privately (counts only).")
     ap.add_argument("repo", type=Path)
     ap.add_argument("--out", type=Path, help="output folder (outside the repo); required unless --verify")
@@ -4379,6 +4463,10 @@ def main(argv=None) -> int:
     ap.add_argument("--remote", action="append", default=[], metavar="NAME",
                     help="also fetch and count this remote (repeatable). By default only the studio's own remote is "
                          "counted (origin, else the one the checkout tracks); an engine's upstream or a fork source is not")
+    ap.add_argument("--exclude-remote", action="append", default=[], metavar="NAME",
+                    help="leave out the history this remote holds (repeatable): use it for an engine fork's upstream, so "
+                         "the engine's own commits and people are not counted as the studio's. Other remotes are never "
+                         "subtracted by default")
     ap.add_argument("--sample-files", type=int, default=400, help="simple mode: source files to read")
     ap.add_argument("--build", choices=["detect", "discover", "full"], default="detect",
                     help="full mode: detect = read manifests (default); discover = build and list tests; full = build and run tests. "
@@ -4453,10 +4541,12 @@ def main(argv=None) -> int:
     git_top = repo
     if state["is_git"]:
         cleanup_worktrees(repo, out)
-        counted, remotes, remote_why = counted_remotes(repo, a.remote)
+        counted, remotes, remote_why = counted_remotes(repo, [r for r in a.remote if r not in a.exclude_remote])
+        counted = [r for r in counted if r not in a.exclude_remote] or counted
         sync = sync_repo(repo, not a.no_sync, counted, remotes)
         sync["remote_choice"] = remote_why
         sync["remotes_not_counted"] = len(set(remotes) - set(counted))
+        sync["remotes_excluded"] = len(set(a.exclude_remote) & set(remotes))
         if sync["status"] in ("failed", "partly_fetched"):
             reasons.append("sync_failed")
         state = repo_state(repo)
@@ -4466,7 +4556,14 @@ def main(argv=None) -> int:
             head_sha = git(repo, "rev-parse", "HEAD").strip()
         except RuntimeError:
             head_sha = None
-        union = union_revs(head_sha, counted, remotes, repo)
+        union = union_revs(head_sha, counted, remotes, repo, a.exclude_remote)
+        others = sorted(set(remotes) - set(counted) - set(a.exclude_remote))
+        if others:  # info only: what other remotes hold that the counted history does not
+            try:
+                sync["other_remotes_extra_commits"] = int(git(repo, "rev-list", "--count",
+                                                              *[f"--remotes={r}" for r in others], "--not", *union).strip() or 0)
+            except RuntimeError:
+                sync["other_remotes_extra_commits"] = None
         tips = branch_tips(repo, counted, head_sha, pathspec)
         def contains(anc, desc):
             return subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", anc, desc],
@@ -4586,6 +4683,10 @@ def main(argv=None) -> int:
         if cp.exists():
             census = revalidate_census(json.loads(cp.read_text("utf-8")), repo)
             lanes["review"] = "census recorded (the session's AI model read the source)"
+            if census.get("revalidated_dropped"):
+                reasons.append("census_sentences_dropped")
+                log(f"ERROR: {census['revalidated_dropped']} census sentence(s) failed the privacy check and were dropped; "
+                    "rewrite them without names, file names, paths or links and re-run add_census.py")
         else:
             lanes["review"] = "not run: a full run needs the reviewer census and task mining (see add_census.py)"
             reasons.append("census_not_run")
@@ -4815,6 +4916,7 @@ def main(argv=None) -> int:
         "file": None if why_not else COMMIT_IDS_FILE, "count": None if why_not else len(set(cids)),
         "p4_changes": len(p4_changes), "own_files_file": OWN_FILES_FILE if fids is not None else None,
         "own_files": len({x for x, _ in fids}) if fids is not None else None,
+        "ids_sha256": None if why_not else hashlib.sha256("\n".join(sorted({x for x, _ in cids})).encode()).hexdigest(),
         "salt_fingerprint": fp, "salt_source": "studio salt file" if a.commit_salt_file else "this run only",
         "hash": ID_HASH_NOTE, "label": "unknown" if why_not else "verified",
         "method": "one line per commit in the measured history (git log of the measured ref) and per submitted Perforce "

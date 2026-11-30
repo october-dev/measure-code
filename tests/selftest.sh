@@ -126,7 +126,7 @@ import csv, json, sys, pathlib
 w = pathlib.Path(sys.argv[1])
 load = lambda p: json.loads((w / p / "measure.json").read_text())
 d = load("full")
-assert d["schema"] == "october.measure/v1" and d["kind"] == "code" and d["mode"] == "full" and d["tool_version"] == "0.8.3"
+assert d["schema"] == "october.measure/v1" and d["kind"] == "code" and d["mode"] == "full" and d["tool_version"] == "0.8.4"
 g = d["git"]
 assert g["commits"] == 9 and g["authors_human"] == 4 and g["authors_bot"] == 1, g
 assert g["pre_cutoff_commits"] == 2 and g["history_complete"] is True, g
@@ -425,6 +425,8 @@ cd "$WORK"
 "$PY" "$M" "$U" --out "$WORK/o-u-studio" --label game-x --blame-seconds 0 --no-dream --studio-name "Zq Studio" >/dev/null 2>&1
 "$PY" "$M" "$U" --out "$WORK/o-u-settled" --label game-x --blame-seconds 0 --no-dream --settle "$WORK/settle.json" \
   --project-type client_game >/dev/null 2>&1
+printf '{"files": {"Source/Game/Acme.cpp": "excluded"}}' > "$WORK/settle-files.json"
+"$PY" "$M" "$U" --out "$WORK/o-u-filesettled" --label game-x --blame-seconds 0 --no-dream --settle "$WORK/settle-files.json" >/dev/null 2>&1
 mkdir -p "$WORK/bin"
 cat > "$WORK/bin/p4" <<'SH'
 #!/bin/sh
@@ -466,6 +468,10 @@ assert oc["content_folders"] == {"total": 4, "own": 0, "template": 1, "bought": 
 assert oc["unsettled"]["non_cpp_code_in_unreal_loc"] == 2
 st = json.loads((w / "o-u-studio/measure.json").read_text())["own_code"]
 assert st["own_loc"] == 35 and st["excluded"]["third_party_plugin"] == {"files": 1, "loc": 11} and "unsettled_plugin" not in st["excluded"], st
+fs = json.loads((w / "o-u-filesettled/measure.json").read_text())["own_code"]
+assert fs["unsettled"]["foreign_copyright_files"] == 0 and fs["unsettled"]["copyright_holders_presumed"] is False, ("a settled, excluded file is not an open question", fs["unsettled"])
+assert fs["excluded"]["foreign_copyright"]["files"] == 1, fs["excluded"]
+assert json.loads((w / "o-u/measure.json").read_text())["own_code"]["unsettled"]["foreign_copyright_files"] == 1
 se = json.loads((w / "o-u-settled/measure.json").read_text())
 assert se["own_code"]["content_folders"] == {"total": 4, "own": 2, "template": 1, "bought": 1, "unsettled": 0}, se["own_code"]["content_folders"]
 assert se["own_code"]["excluded"]["unsettled_plugin"]["files"] == 1 and se["own_code"]["own_loc"] == 35
@@ -740,6 +746,7 @@ git clone -q "file://$U" "$X/origin-fork" && cd "$X/origin-fork" && printf 'int 
 cd "$U" && for i in $(seq 1 12); do printf "int u$i(void) { return $i; }\n" > "u$i.c"; commit_as "2023-01-1${i: -1}T10:00:00Z" "Up $i" "up$i@example.org" "upstream $i"; done
 git clone -q "file://$X/origin-fork" "$X/studio" && cd "$X/studio" && git remote add upstream "file://$U" && git fetch -q upstream && cd "$WORK"
 mc "$X/studio" --out "$X/o-up" --mode simple
+mc "$X/studio" --out "$X/o-upx" --mode simple --exclude-remote upstream
 mc "$X/studio" --out "$X/o-up2" --mode simple --remote upstream
 # Nine same-day changes cherry-picked to two platform branches
 CP="$X/picks"; mkdir -p "$CP" && cd "$CP" && git init -q -b main && printf 'def base():\n    return 0\n' > base.py && commit_as "2024-12-01T10:00:00Z" "Dev One" "one@example.com" "base"
@@ -785,7 +792,7 @@ import json, sys, pathlib, subprocess
 x = pathlib.Path(sys.argv[1])
 L = lambda o: json.loads((x / o / "measure.json").read_text())
 d = L("o-sync")
-assert d["tool_version"] == "0.8.3"
+assert d["tool_version"] == "0.8.4"
 s, b, r = d["sync"], d["branches"], d["history_ref"]
 assert s["status"] == "fetched" and s["remotes_counted"] == 1 and s["commits_fetched"] == 2, ("re-run fetched the 2 new commits", s)
 assert d["git"]["commits"] == 12 + 3 + 3 + 2 + 1, ("cache recomputed after the sync; the deleted mobile branch is kept (no prune)", d["git"]["commits"])
@@ -801,7 +808,9 @@ assert n["sync"]["status"] == "skipped" and n["history_ref"]["measured"] == "hea
 dc = L("o-docs")["branches"]
 assert dc["measured_branch_reason"].startswith("largest_source_tree") and L("o-docs")["tree"]["source_files"] == 4, dc
 up, up2 = L("o-up"), L("o-up2")
-assert up["sync"]["remotes_not_counted"] == 1 and up["git"]["commits"] == 1 and up["people"]["merged_people"] == 1, ("history the upstream also holds is inherited, not the studio's", up["git"]["commits"], up["people"]["merged_people"])
+assert up["sync"]["remotes_not_counted"] == 1 and up["git"]["commits"] == 2 and up["sync"]["other_remotes_extra_commits"] == 12, ("another remote is never subtracted by default", up["git"]["commits"], up["sync"])
+upx = L("o-upx")
+assert upx["git"]["commits"] == 1 and upx["people"]["merged_people"] == 1 and upx["sync"]["remotes_excluded"] == 1, ("--exclude-remote leaves an engine upstream's history out", upx["git"]["commits"])
 assert up2["git"]["commits"] == 14, up2["git"]["commits"]
 pk = L("o-picks")
 assert pk["branches"]["duplicate_patches"]["duplicates"] == 18 and pk["git"]["commits"] == 10, (pk["branches"]["duplicate_patches"], pk["git"]["commits"])
@@ -837,17 +846,17 @@ PYEOF2
 # lowercase names, person-like tags, labels
 TP="$X/tweaked"; mkdir -p "$TP" && cd "$TP" && git init -q -b main && printf 'def base():\n    return 0\n' > base.py && commit_as "2024-12-01T10:00:00Z" "Dev One" "one@example.com" "base"
 git checkout -q -b xbox && git checkout -q -b ps && git checkout -q main
-for i in $(seq 1 9); do printf "def fix$i():\n    return $i\n" > "fix$i.py"; commit_as "2025-03-01T1${i}:00:00Z" "Dev One" "one@example.com" "handle the input lag case $i"; done
-for br in xbox ps; do git checkout -q $br; for i in $(seq 1 9); do printf "def fix$i():\n    return $i  # $br\n" > "fix$i.py"; commit_as "2025-03-0$([ $br = xbox ] && echo 2 || echo 3)T1${i}:00:00Z" "Dev One" "one@example.com" "handle the input lag case $i"; done; done
+for i in $(seq 1 9); do printf "def fix$i():\n    a = 1\n    b = 2\n    c = 3\n    d = 4\n    return $i\n" > "fix$i.py"; commit_as "2025-03-01T1${i}:00:00Z" "Dev One" "one@example.com" "handle the input lag case $i"; done
+for br in xbox ps; do git checkout -q $br; for i in $(seq 1 9); do printf "def fix$i():\n    a = 1\n    b = 2\n    c = 3\n    d = 4\n    return $i  # $br\n" > "fix$i.py"; commit_as "2025-03-0$([ $br = xbox ] && echo 2 || echo 3)T1${i}:00:00Z" "Dev One" "one@example.com" "handle the input lag case $i"; done; done
 git checkout -q main && cd "$WORK"
 mc "$TP" --out "$X/o-tweaked" --mode simple
 # engine clone: origin is the engine's upstream, the checkout tracks the studio's remote
 EU="$X/eng-up"; mkdir -p "$EU" && cd "$EU" && git init -q -b main && for i in $(seq 1 6); do printf "int e$i;\n" > "e$i.c"; commit_as "2021-0$i-01T10:00:00Z" "Eng $i" "eng$i@example.org" "engine $i"; done
 git clone -q "file://$EU" "$X/eng-studio-src" && cd "$X/eng-studio-src" && printf 'int g;\n' > g.c && commit_as "2023-01-01T10:00:00Z" "Dev One" "one@example.com" "game" && cd "$WORK"
 git clone -q "file://$EU" "$X/eng-clone" && cd "$X/eng-clone" && git remote add studio "file://$X/eng-studio-src" && git fetch -q studio && git checkout -q -b work --track studio/main && cd "$WORK"
-mc "$X/eng-clone" --out "$X/o-eng"
+mc "$X/eng-clone" --out "$X/o-eng" --exclude-remote origin
 # the same output folder with another cutoff recomputes every date count
-mc "$X/eng-clone" --out "$X/o-eng" --cutoff 2022-06-01
+mc "$X/eng-clone" --out "$X/o-eng" --cutoff 2022-06-01 --exclude-remote origin
 # --verify from a checkout that is not the measured branch
 git clone -q "file://$R" "$X/ver-clone" && git -C "$X/ver-clone" checkout -q console
 mc "$X/ver-clone" --out "$X/o-ver"
@@ -886,5 +895,57 @@ gr = L("o-gradle")
 assert next(iter(gr["tree"]["languages"])) == "Kotlin" and "Batch" not in gr["tree"]["languages"] and "Shell" not in gr["tree"]["languages"], gr["tree"]["languages"]
 print("selftest: 0.8.3 tweaked ports, checkout's remote, cutoff cache, verify, old-dated tip, names, tags, labels, build wrappers OK")
 PYEOF3
+# 0.8.4: git-flow with recurring subjects stays distinct; other remotes never subtracted; name filters
+GF="$X/gitflow"; mkdir -p "$GF" && cd "$GF" && git init -q -b main
+for i in $(seq 1 20); do printf "def m$i():\n    return $i\n" > "m$i.py"; commit_as "2024-0$(( (i % 9) + 1 ))-05T10:00:00Z" "Dev One" "one@example.com" "main work item $i"; done
+git checkout -q -b develop
+SUBJ=("Update localization strings" "Address review comments" "Fix lint warnings" "Tune spawn rates" "Refactor input handling" "Polish menu layout" "Adjust camera easing" "Clean up physics step")
+for i in $(seq 1 40); do printf "def d$i():\n    v = $i * 3\n    return v\n" > "d$i.py"; commit_as "2025-04-$(printf %02d $(( (i % 28) + 1 )))T1$(( i % 10 )):00:00Z" "Dev One" "one@example.com" "${SUBJ[$(( i % 8 ))]}"; done
+git checkout -q main && cd "$WORK"
+git clone -q "file://$GF" "$X/gf-clone" && git -C "$X/gf-clone" fetch -q origin develop:refs/remotes/origin/develop
+mc "$X/gf-clone" --out "$X/o-gf" --mode simple --no-sync
+for kind in backup fork oldhost; do
+  git clone -q --mirror "file://$GF" "$X/rem-$kind.git"
+  git clone -q "file://$GF" "$X/r-$kind" && git -C "$X/r-$kind" remote add $kind "file://$X/rem-$kind.git" && git -C "$X/r-$kind" fetch -q $kind
+  mc "$X/r-$kind" --out "$X/o-r-$kind" --mode simple
+done
+"$PY" - "$X" "$M" <<'PYEOF4'
+import json, sys, pathlib, importlib.util
+x = pathlib.Path(sys.argv[1]); L = lambda o: json.loads((x / o / "measure.json").read_text())
+spec = importlib.util.spec_from_file_location("m", sys.argv[2]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+gf = L("o-gf")
+assert gf["git"]["commits"] == 60 and gf["branches"]["duplicate_patches"].get("near_duplicates", 0) == 0, ("recurring subjects on different files are distinct", gf["git"]["commits"], gf["branches"]["duplicate_patches"])
+for kind in ("backup", "fork", "oldhost"):
+    r = L(f"o-r-{kind}")
+    assert r["git"]["commits"] == 60, (f"a {kind} remote never subtracts the studio's own history", r["git"]["commits"])
+ordinary = ["Physics and rendering code share one scheduler across the frame",
+            "The lead programmer path through the build is documented in the wiki",
+            "Jobs run by jenkins rebuild the client every night",
+            "Saves are written by the game in a compact binary format",
+            "Matchmaking and lobby code live in one service",
+            "Levels are made by hand and checked by automated tests",
+            "Credits screen lists the studio and its tools",
+            "Audio and animation work share one event system",
+            "The engine fixed timestep keeps physics deterministic",
+            "Thanks to caching the shader warmup is short"]
+bad = [t for t in ordinary if m.person_like(t, set())]
+assert not bad, ("ordinary sentences are not names", bad)
+for t in ("jane fixed the netcode and rahul rewrote the lobby", "credit: rahul mehta", "the console port was led by jane and rahul",
+          "lead artist rahul drew the menus", "priya's branch holds the port"):
+    assert m.person_like(t, set()), t
+assert m.text_problems("tags[0]", "owner:jane roe", set()) and m.text_problems("tags[0]", "owner:Jane Roe", set())
+for t in ("engine:Unreal Engine", "genre:Tower Defense", "project:Star Fall", "platform:PlayStation"):
+    assert not m.text_problems("tags[0]", t, set()), t
+deny = {"will page", "mark stone", "will@example.com"}
+toks = m.name_tokens(deny)
+for t in ("Players page through the inventory and will mark favourites", "A save mark is written at each stone checkpoint"):
+    assert not m.text_problems("census.summary", t, deny) and not m.person_like(t, toks), t
+assert m.text_problems("census.summary", "Most of the netcode came from will page early on", deny)
+print("selftest: 0.8.4 git-flow subjects, other remotes, name filters OK")
+PYEOF4
+# a console that cannot print every character (cp1252 or ascii on Windows) never crashes a run
+PYTHONIOENCODING=ascii "$PY" "$M" "$GF" --out "$X/o-ascii" --mode simple --no-sync --tag "genre:café arena" --review >/dev/null
+test -s "$X/o-ascii/report.md"
+echo "selftest: ascii console OK"
 PY="$PY" bash "$HERE/tests/drift_selftest.sh"
 echo "selftest: passed"

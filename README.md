@@ -40,7 +40,7 @@ python3 $SKILL/scripts/measure_code.py ~/code/my-game \
     --out ./measure-out/game-client --label game-client --tag project:my-game
 ```
 
-Reasons: `simple_mode`, `not_a_git_repository`, `no_commits`, `shallow_clone`, `census_not_run`, `task_mining_skipped`, `build_failed`, `build_environment_missing`, `build_timed_out`, `build_unsupported`, `code_age_partial`, `code_age_not_run`, `sync_failed`, `tree_not_primary`. Failing tests are not a reason: the pass rate is reported, and `tests: some_failed` is recorded as info.
+Reasons: `simple_mode`, `not_a_git_repository`, `no_commits`, `shallow_clone`, `census_not_run`, `task_mining_skipped`, `build_failed`, `build_environment_missing`, `build_timed_out`, `build_unsupported`, `code_age_partial`, `code_age_not_run`, `sync_failed`, `tree_not_primary`, `census_sentences_dropped` (a census sentence failed the privacy check when the run read census.json: rewrite it and re-run add_census.py). Failing tests are not a reason: the pass rate is reported, and `tests: some_failed` is recorded as info.
 
 The build reasons apply only to a build you asked for (`--build discover` or `full`). With the default `--build detect` no build is executed, and that is recorded as info (`status_info: {"build": "not_requested"}`), not as a reason for `partial`. Simple mode is always `estimate`.
 
@@ -71,6 +71,7 @@ Or in your coding agent (Claude Code, Codex, Grok, Hermes ...):
 | `--no-sync` | off | skip the fetch from the remote (by default every branch and tag of the studio's remote is fetched and a shallow clone completed first; nothing is pruned, the checkout is never changed) |
 | `--tree primary\|head` | primary | primary = measure files on the remote's default branch (the checkout if it is that branch plus unpushed commits; the branch with the most source if the default is empty or trivially small), in a temporary worktree when it isn't the checkout; head = the checked-out files |
 | `--remote NAME` | the checkout's remote, else origin | also fetch and count this remote (repeatable); by default an engine's upstream or a fork source is not counted |
+| `--exclude-remote NAME` | none | leave out the history this remote holds (repeatable): use it for an engine fork's upstream. Other remotes (backup mirror, teammate's fork, old host) are never subtracted by default |
 | `--build detect\|discover\|full` | detect | discover builds each project root and lists tests; full also runs the suites. Both **execute repo code** |
 | `--install` | off | with discover/full: install dependencies from the lockfile first. **Uses the network** and runs install scripts (scratch HOME, credential-like env vars removed) |
 | `--max-roots N` | 3 | project roots the build probe tries, largest first (subfolders included) |
@@ -141,7 +142,7 @@ See [`examples/`](examples/) for output built from **synthetic** data.
 
 ## Already measured with an older version?
 
-Results from measure-code before 0.8.1 may have missed commits not yet pulled, other branches, or measured an empty
+Results from measure-code before 0.8.4 may have missed commits not yet pulled, other branches, or measured an empty
 default branch. Instead of re-running every repo, check each one first (usually seconds per repo; longer for big repos in `--url` mode; counts only):
 
 ```bash
@@ -152,12 +153,12 @@ python3 <skill>/scripts/drift_check.py --table <out>          # drift-table.md a
 ```
 
 It fetches from the repo's own remote (same rules as a measurement: never the checkout, nothing pruned, no prompts),
-counts every branch, works out which branch 0.8.1 would measure and compares with the earlier result. It writes
+counts every branch, works out which branch the current version would measure and compares with the earlier result. It writes
 `drift.json` beside the earlier `measure.json`: `ok_keep` (keep it), `rerun` (with reasons: `commits_missing`,
 `remote_had_unpulled_commits`, `tree_on_other_branch`, `tree_behind`, `other_branch_work_unmeasured`,
 `previous_shallow`, `previous_no_history`, `previous_sync_failed`, `previous_commit_not_found`, `previous_unreadable`,
-`previous_unverifiable` (edited or incomplete), `previous_older_multi_branch` (made before 0.8.1 on a repo with several
-branches: copies of changes on platform branches were counted twice and could look like AI pace), `branch_choice_uncertain`)
+`previous_unverifiable` (edited or incomplete), `previous_older_multi_branch` (made before 0.8.4 on a repo with several
+branches or remotes: copies of changes may have been counted twice or wrongly merged, or another remote's history subtracted), `branch_choice_uncertain`)
 or `check_failed` (the remote could not be reached, or `--no-sync` was used: fix access and run it again). A re-run is
 asked for when 10 or more commits are missing, 5 or more in a repo under 100 commits, or 2% or more (2 at least); or when
 the measured branch gained 500 source lines, or 2% (50 at least). With the salt, the count of commits
@@ -165,7 +166,10 @@ the earlier result left out is exact (`verified`); without it, it is the differe
 counts are raw (a cherry-picked copy counts on each branch), so a re-run may come out a little lower than the check.
 The `ok_keep` verdict also needs the earlier file to be unedited (its payload digest) and the sync to have worked.
 Re-run measure-code only on the `rerun` rows, with the same label and salts. `studio.py check` accepts an older result
-when an `ok_keep` drift.json from drift_check 0.8.3+, at most 30 days old, sits beside it and matches its file.
+when an `ok_keep` drift.json from drift_check 0.8.4+, at most 30 days old, sits beside it and matches its file.
+
+
+**What `verified` means.** Every figure is measured by the seller's own run of this script. `verified` means the run counted it from the repository, not that a third party checked it: the seller controls the machine, so a result file can be edited and its digest recomputed. A buyer re-checks any result with `measure_code.py <repo> --verify measure.json` against their own copy of the repository; until then, treat seller results as *measured (seller-run)*.
 
 ## Lanes
 

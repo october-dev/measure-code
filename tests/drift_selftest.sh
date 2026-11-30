@@ -60,6 +60,14 @@ p = sys.argv[2]; d = json.load(open(p)); d["tool_version"] = "0.8.0"; d["provena
 json.dump(d, open(p, "w"))
 TEOF
 drift "$WORK/c10" --previous "$WORK/t10/code/j/measure.json"
+mkdir -p "$WORK/t10b/code"; cp -R "$WORK/t10/code/j" "$WORK/t10b/code/j3"; rm -f "$WORK/t10b/code/j3/drift.json"
+"$PY" - "$M" "$WORK/t10b/code/j3/measure.json" <<'TEOF'
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("m", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+p = sys.argv[2]; d = json.load(open(p)); d["tool_version"] = "0.8.3"; d["provenance"]["payload_digest"] = m.payload_digest(d)
+json.dump(d, open(p, "w"))
+TEOF
+drift "$WORK/c10" --previous "$WORK/t10b/code/j3/measure.json"
 # 10 nine new commits in a small repo (40 commits) ask for a re-run
 mkdir -p "$WORK/r11" && cd "$WORK/r11" && git init -q -b master && for i in $(seq 1 40); do printf "v$i = $i\n" > "s$i.py"; c "2023-05-0$(( (i % 9) + 1 ))T10:00:00Z" "s $i"; done; cd "$WORK"
 git clone -q "file://$WORK/r11" "$WORK/c11"; old "$WORK/c11" "$WORK/t11/code/k"
@@ -72,6 +80,8 @@ h, i, j, k = L("t8/code/h/drift.json"), L("t9/code/i/drift.json"), L("t10/code/j
 assert h["verdict"] == "rerun" and "previous_unverifiable" in h["reasons"] and h["previous"]["payload_verified"] is False, h
 assert i["verdict"] == "check_failed" and i["reasons"] == ["not_synced"] and i["sync_status"] == "skipped", i
 assert j["verdict"] == "rerun" and "previous_older_multi_branch" in j["reasons"], j
+j3 = L("t10b/code/j3/drift.json")
+assert j3["verdict"] == "rerun" and "previous_older_multi_branch" in j3["reasons"], ("0.8.3 multi-branch results are re-run", j3)
 assert k["verdict"] == "rerun" and "commits_missing" in k["reasons"] and k["now"]["missing_from_previous"] == 9, k
 print("drift selftest: tampered, unsynced, older multi-branch and small-repo rules OK")
 TEOF

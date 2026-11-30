@@ -46,7 +46,8 @@ REASONS = (
     "previous_commit_not_found",      # the commit the old run measured is no longer in the history (rewritten)
     "previous_unreadable",            # the previous measure.json is missing or not a measure-code result
     "previous_unverifiable",          # its payload digest does not match, or it has no commit fingerprint: edited or incomplete
-    "previous_older_multi_branch",    # made before 0.8.1 on a repo with several branches: cherry-picked ports were counted
+    "previous_older_multi_branch",    # made before 0.8.4 on a repo with several branches or remotes: ports, near-copies or
+                                      # other remotes' history may have been counted wrongly
                                       # twice and could flip commits to AI-assisted, which only a re-run corrects
     "branch_choice_uncertain",        # URL mode could not size the branches, so the measured branch is not certain
 )
@@ -150,7 +151,7 @@ def added_source_lines(repo: Path, old: str, new: str) -> int | None:
 
 
 def check(repo: Path | None, url: str | None, prev_path: Path, salt_file: Path | None, extra_remotes: list,
-          no_sync: bool) -> dict:
+          no_sync: bool, exclude: list | tuple = ()) -> dict:
     res = {"schema": SCHEMA, "tool": TOOL, "tool_version": VERSION, "checked_at": now(), "mode": "url" if url else "local",
            "verdict": None, "reasons": [], "label": None, "sync_status": None,
            "previous": {"file_sha256": None, "payload_digest": None, "payload_verified": None, "tool_version": None, "commits": None,
@@ -215,7 +216,8 @@ def check(repo: Path | None, url: str | None, prev_path: Path, salt_file: Path |
             sizes = blob_sizes_available(repo)
         else:
             repo = repo.resolve()
-            counted, remotes, _why = mc.counted_remotes(repo, extra_remotes)
+            counted, remotes, _why = mc.counted_remotes(repo, [r for r in extra_remotes if r not in exclude])
+            counted = [r for r in counted if r not in exclude] or counted
             sy = mc.sync_repo(repo, not no_sync, counted, remotes)
             res["sync_status"] = sy["status"]
             res["now"]["commits_fetched"] = sy.get("commits_fetched")
@@ -229,7 +231,7 @@ def check(repo: Path | None, url: str | None, prev_path: Path, salt_file: Path |
                 head_sha = git(repo, "rev-parse", "--verify", "-q", "HEAD^{commit}").strip()
             except RuntimeError:
                 head_sha = None
-            union = mc.union_revs(head_sha, counted, remotes, repo)
+            union = mc.union_revs(head_sha, counted, remotes, repo, exclude)
             patterns = ["refs/heads"] + [f"refs/remotes/{r}" for r in counted]
             default_sha = sy.get("_default")
             sizes = not is_partial(repo)
@@ -282,7 +284,10 @@ def check(repo: Path | None, url: str | None, prev_path: Path, salt_file: Path |
         gap = missing if n["missing_label"] == "verified" else max(0, total - old_count)
         if gap >= GAP_MIN or (old_count < SMALL_REPO and gap >= GAP_MIN_SMALL) or (gap >= 2 and gap >= GAP_SHARE * max(old_count, 1)):
             reasons.append("commits_missing")
-        if ver_tuple(pv["tool_version"]) < (0, 8, 1) and len(tips) > 1:
+        pdp = ((prev.get("branches") or {}).get("duplicate_patches") or {}) if isinstance(prev, dict) else {}
+        psy = (prev.get("sync") or {}) if isinstance(prev, dict) else {}
+        if ver_tuple(pv["tool_version"]) < (0, 8, 4) and (len(tips) > 1 or (pdp.get("near_duplicates") or 0) > 0
+                                                          or (psy.get("remotes_not_counted") or 0) > 0):
             reasons.append("previous_older_multi_branch")
         if not sizes and n["primary_reason"].startswith("largest_source_tree"):
             reasons.append("branch_choice_uncertain")
@@ -403,6 +408,11 @@ def table(folder: Path) -> int:
 
 
 def main(argv=None) -> int:
+    for _stream in (sys.stdout, sys.stderr):  # a Windows console in cp1252 must never crash a run on a character
+        try:
+            _stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
     ap = argparse.ArgumentParser(description="Check whether an earlier measure-code result needs a re-run (counts only).")
     ap.add_argument("repo", nargs="?", type=Path, help="local copy of the repo (any clone; it is brought up to date)")
     ap.add_argument("--url", help="git URL to check without a local copy (a temporary blob-less clone, deleted after)")
@@ -411,6 +421,7 @@ def main(argv=None) -> int:
     ap.add_argument("--commit-salt-file", type=Path,
                     help="the studio's commit salt (the one the earlier run used): gives an exact count of commits it left out")
     ap.add_argument("--remote", action="append", default=[], help="also count this remote (as with measure-code)")
+    ap.add_argument("--exclude-remote", action="append", default=[], help="leave out the history this remote holds (as with measure-code)")
     ap.add_argument("--no-sync", action="store_true", help="do not fetch first (offline copies)")
     ap.add_argument("--table", type=Path, metavar="FOLDER", help="build drift-table.md/.csv from every drift.json under FOLDER")
     a = ap.parse_args(argv)
@@ -421,7 +432,7 @@ def main(argv=None) -> int:
     if a.repo and not a.repo.expanduser().is_dir():
         ap.error("repository folder not found")
     doc = check(a.repo.expanduser() if a.repo else None, a.url, a.previous.expanduser(),
-                a.commit_salt_file.expanduser() if a.commit_salt_file else None, a.remote, a.no_sync)
+                a.commit_salt_file.expanduser() if a.commit_salt_file else None, a.remote, a.no_sync, a.exclude_remote)
     out = (a.out.expanduser() if a.out else a.previous.expanduser().parent) / "drift.json"
     write(doc, out)
     print(f"drift_check: {doc['verdict']}" + (f" ({', '.join(doc['reasons'])})" if doc["reasons"] else "") + f" -> {out}")

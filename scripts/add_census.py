@@ -172,6 +172,11 @@ def grounding_problem(g, repo: Path, files: set) -> str | None:
 
 
 def main(argv=None) -> int:
+    for _stream in (sys.stdout, sys.stderr):  # never crash on a cp1252 Windows console
+        try:
+            _stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
     ap = argparse.ArgumentParser(description="Validate and store the reviewer census and task mining.")
     ap.add_argument("draft", type=Path)
     ap.add_argument("--out", type=Path, required=True)
