@@ -139,6 +139,29 @@ Buyers price pre-2025 code and want to see how much later work was written with 
 
 See [`examples/`](examples/) for output built from **synthetic** data.
 
+## Already measured with an older version?
+
+Results from measure-code before 0.8.1 may have missed commits not yet pulled, other branches, or measured an empty
+default branch. Instead of re-running every repo, check each one first (seconds per repo, counts only):
+
+```bash
+python3 <skill>/scripts/drift_check.py <repo> --previous <out>/code/<label>/measure.json \
+    --commit-salt-file <the same salt file the earlier run used>
+python3 <skill>/scripts/drift_check.py --url <git url> --previous <measure.json> --commit-salt-file <salt>   # no local copy
+python3 <skill>/scripts/drift_check.py --table <out>          # drift-table.md and .csv for the whole studio
+```
+
+It fetches from the repo's own remote (same rules as a measurement: never the checkout, nothing pruned, no prompts),
+counts every branch, works out which branch 0.8.1 would measure and compares with the earlier result. It writes
+`drift.json` beside the earlier `measure.json`: `ok_keep` (keep it), `rerun` (with reasons: `commits_missing`,
+`remote_had_unpulled_commits`, `tree_on_other_branch`, `tree_behind`, `other_branch_work_unmeasured`,
+`previous_shallow`, `previous_no_history`, `previous_sync_failed`, `previous_commit_not_found`, `previous_unreadable`)
+or `check_failed` (the remote could not be reached: fix access and run it again). With the salt, the count of commits
+the earlier result left out is exact (`verified`); without it, it is the difference of counts (`estimated`). Commit
+counts are raw (a cherry-picked copy counts on each branch), so a re-run may come out a little lower than the check.
+Re-run measure-code only on the `rerun` rows, with the same label and salts. `studio.py check` accepts an older result
+when an `ok_keep` drift.json from drift_check 0.8.2+, at most 30 days old, sits beside it and matches its file.
+
 ## Lanes
 
 | lane | simple | full |

@@ -126,7 +126,7 @@ import csv, json, sys, pathlib
 w = pathlib.Path(sys.argv[1])
 load = lambda p: json.loads((w / p / "measure.json").read_text())
 d = load("full")
-assert d["schema"] == "october.measure/v1" and d["kind"] == "code" and d["mode"] == "full" and d["tool_version"] == "0.8.1"
+assert d["schema"] == "october.measure/v1" and d["kind"] == "code" and d["mode"] == "full" and d["tool_version"] == "0.8.2"
 g = d["git"]
 assert g["commits"] == 9 and g["authors_human"] == 4 and g["authors_bot"] == 1, g
 assert g["pre_cutoff_commits"] == 2 and g["history_complete"] is True, g
@@ -785,7 +785,7 @@ import json, sys, pathlib, subprocess
 x = pathlib.Path(sys.argv[1])
 L = lambda o: json.loads((x / o / "measure.json").read_text())
 d = L("o-sync")
-assert d["tool_version"] == "0.8.1"
+assert d["tool_version"] == "0.8.2"
 s, b, r = d["sync"], d["branches"], d["history_ref"]
 assert s["status"] == "fetched" and s["remotes_counted"] == 1 and s["commits_fetched"] == 2, ("re-run fetched the 2 new commits", s)
 assert d["git"]["commits"] == 12 + 3 + 3 + 2 + 1, ("cache recomputed after the sync; the deleted mobile branch is kept (no prune)", d["git"]["commits"])
@@ -832,4 +832,5 @@ for leak in ("port1", "mob1", "master", "xbox", "Dev Two", "two@example.com", "h
     assert leak not in text, leak
 print("selftest: 0.8.1 sync, branch choice, own remote, cherry-picks, cache, worktrees, dates, bare, boundary OK")
 PYEOF2
+PY="$PY" bash "$HERE/tests/drift_selftest.sh"
 echo "selftest: passed"
