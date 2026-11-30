@@ -126,7 +126,7 @@ import csv, json, sys, pathlib
 w = pathlib.Path(sys.argv[1])
 load = lambda p: json.loads((w / p / "measure.json").read_text())
 d = load("full")
-assert d["schema"] == "october.measure/v1" and d["kind"] == "code" and d["mode"] == "full" and d["tool_version"] == "0.8.2"
+assert d["schema"] == "october.measure/v1" and d["kind"] == "code" and d["mode"] == "full" and d["tool_version"] == "0.8.3"
 g = d["git"]
 assert g["commits"] == 9 and g["authors_human"] == 4 and g["authors_bot"] == 1, g
 assert g["pre_cutoff_commits"] == 2 and g["history_complete"] is True, g
@@ -785,7 +785,7 @@ import json, sys, pathlib, subprocess
 x = pathlib.Path(sys.argv[1])
 L = lambda o: json.loads((x / o / "measure.json").read_text())
 d = L("o-sync")
-assert d["tool_version"] == "0.8.2"
+assert d["tool_version"] == "0.8.3"
 s, b, r = d["sync"], d["branches"], d["history_ref"]
 assert s["status"] == "fetched" and s["remotes_counted"] == 1 and s["commits_fetched"] == 2, ("re-run fetched the 2 new commits", s)
 assert d["git"]["commits"] == 12 + 3 + 3 + 2 + 1, ("cache recomputed after the sync; the deleted mobile branch is kept (no prune)", d["git"]["commits"])
@@ -801,7 +801,7 @@ assert n["sync"]["status"] == "skipped" and n["history_ref"]["measured"] == "hea
 dc = L("o-docs")["branches"]
 assert dc["measured_branch_reason"].startswith("largest_source_tree") and L("o-docs")["tree"]["source_files"] == 4, dc
 up, up2 = L("o-up"), L("o-up2")
-assert up["sync"]["remotes_not_counted"] == 1 and up["git"]["commits"] == 2 and up["people"]["merged_people"] == 2, (up["git"]["commits"], up["people"]["merged_people"])
+assert up["sync"]["remotes_not_counted"] == 1 and up["git"]["commits"] == 1 and up["people"]["merged_people"] == 1, ("history the upstream also holds is inherited, not the studio's", up["git"]["commits"], up["people"]["merged_people"])
 assert up2["git"]["commits"] == 14, up2["git"]["commits"]
 pk = L("o-picks")
 assert pk["branches"]["duplicate_patches"]["duplicates"] == 18 and pk["git"]["commits"] == 10, (pk["branches"]["duplicate_patches"], pk["git"]["commits"])
@@ -822,7 +822,7 @@ ba = L("o-bare")
 assert ba["tree"]["source_files"] == 15 and ba["branches"]["tree_measured_on"] == "measured_branch_worktree", (ba["tree"]["source_files"], ba["branches"])
 assert L("o-unity")["build"]["engine_version"] == "2021.3.4f1", L("o-unity")["build"]["engine_version"]
 c = L("o-census")
-assert c["label"] == "repo" and c["census"]["summary"] is None and c["census"]["revalidated_dropped"] >= 4, (c["label"], c["census"])
+assert c["label"].startswith("repo-") and c["census"]["summary"] is None and c["census"]["revalidated_dropped"] >= 4, (c["label"], c["census"])
 assert c["census"]["themes"] == ["Handles input and saving across scenes"] and c["census"]["ideas"] == [], c["census"]
 assert c["census"]["what_could_not_be_assessed"] == [], c["census"]
 assert sys.argv[2] == "2" and not (x / "o-badtag/measure.json").exists(), "a tag holding an email stops the run"
@@ -832,5 +832,59 @@ for leak in ("port1", "mob1", "master", "xbox", "Dev Two", "two@example.com", "h
     assert leak not in text, leak
 print("selftest: 0.8.1 sync, branch choice, own remote, cherry-picks, cache, worktrees, dates, bare, boundary OK")
 PYEOF2
+
+# 0.8.3: tweaked ports, the checkout's own remote, cutoff in the cache, --verify on another checkout, an old-dated tip,
+# lowercase names, person-like tags, labels
+TP="$X/tweaked"; mkdir -p "$TP" && cd "$TP" && git init -q -b main && printf 'def base():\n    return 0\n' > base.py && commit_as "2024-12-01T10:00:00Z" "Dev One" "one@example.com" "base"
+git checkout -q -b xbox && git checkout -q -b ps && git checkout -q main
+for i in $(seq 1 9); do printf "def fix$i():\n    return $i\n" > "fix$i.py"; commit_as "2025-03-01T1${i}:00:00Z" "Dev One" "one@example.com" "handle the input lag case $i"; done
+for br in xbox ps; do git checkout -q $br; for i in $(seq 1 9); do printf "def fix$i():\n    return $i  # $br\n" > "fix$i.py"; commit_as "2025-03-0$([ $br = xbox ] && echo 2 || echo 3)T1${i}:00:00Z" "Dev One" "one@example.com" "handle the input lag case $i"; done; done
+git checkout -q main && cd "$WORK"
+mc "$TP" --out "$X/o-tweaked" --mode simple
+# engine clone: origin is the engine's upstream, the checkout tracks the studio's remote
+EU="$X/eng-up"; mkdir -p "$EU" && cd "$EU" && git init -q -b main && for i in $(seq 1 6); do printf "int e$i;\n" > "e$i.c"; commit_as "2021-0$i-01T10:00:00Z" "Eng $i" "eng$i@example.org" "engine $i"; done
+git clone -q "file://$EU" "$X/eng-studio-src" && cd "$X/eng-studio-src" && printf 'int g;\n' > g.c && commit_as "2023-01-01T10:00:00Z" "Dev One" "one@example.com" "game" && cd "$WORK"
+git clone -q "file://$EU" "$X/eng-clone" && cd "$X/eng-clone" && git remote add studio "file://$X/eng-studio-src" && git fetch -q studio && git checkout -q -b work --track studio/main && cd "$WORK"
+mc "$X/eng-clone" --out "$X/o-eng"
+# the same output folder with another cutoff recomputes every date count
+mc "$X/eng-clone" --out "$X/o-eng" --cutoff 2022-06-01
+# --verify from a checkout that is not the measured branch
+git clone -q "file://$R" "$X/ver-clone" && git -C "$X/ver-clone" checkout -q console
+mc "$X/ver-clone" --out "$X/o-ver"
+"$PY" "$M" "$X/ver-clone" --verify "$X/o-ver/measure.json" > "$X/ver.txt" 2>&1 || true
+# an old-dated commit at the tip of the measured branch
+OD="$X/olddate"; git clone -q "file://$CP" "$OD" && cd "$OD" && printf 'def late():\n    return 9\n' > late.py && git add -A && GIT_AUTHOR_DATE="2015-01-01T10:00:00Z" GIT_COMMITTER_DATE="2015-01-01T10:00:00Z" git -c user.name="Dev One" -c user.email=one@example.com commit -qm "old dated" && cd "$WORK"
+mc "$OD" --out "$X/o-olddate" --mode simple --no-sync
+mc "$TP" --out "$X/o-tag" --mode simple --tag "owner:Jane Roe" || true
+GW="$X/gradle"; mkdir -p "$GW/app/src" && cd "$GW" && git init -q -b main && for i in $(seq 1 200); do echo "@rem line $i" >> gradlew.bat; echo "# line $i" >> gradlew; done \
+  && printf 'fun main() {\n    println(1)\n}\n' > app/src/Main.kt && commit_as "2023-01-01T10:00:00Z" "Dev One" "one@example.com" "app" && cd "$WORK"
+mc "$GW" --out "$X/o-gradle" --mode simple
+"$PY" - "$X" "$M" <<'PYEOF3'
+import json, sys, pathlib, importlib.util
+x = pathlib.Path(sys.argv[1]); L = lambda o: json.loads((x / o / "measure.json").read_text())
+spec = importlib.util.spec_from_file_location("m", sys.argv[2]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+tw = L("o-tweaked")
+dp = tw["branches"]["duplicate_patches"]
+assert dp["near_duplicates"] == 18 and tw["git"]["commits"] == 10, ("tweaked ports counted once", dp, tw["git"]["commits"])
+assert tw["commit_buckets"]["ai_assisted"]["commits"] == 0, ("ports do not flip to AI by pace", tw["commit_buckets"]["ai_assisted"])
+e = L("o-eng")
+assert e["sync"]["remote_choice"] == "upstream_of_checkout" and e["git"]["commits"] == 1 and e["people"]["merged_people"] == 1, (e["sync"], e["git"]["commits"])
+assert e["git"]["pre_cutoff_commits"] == 0 and e["cutoff"] == "2022-06-01", ("cutoff change recomputed, not cached", e["git"]["pre_cutoff_commits"])
+v = (x / "ver.txt").read_text()
+assert "verify: all stable figures match" in v, v
+od = L("o-olddate")
+assert od["branches"]["duplicate_patches"]["duplicates"] == 18 and od["git"]["commits"] == 11, (od["branches"]["duplicate_patches"], od["git"]["commits"])
+assert not (x / "o-tag" / "measure.json").exists() or "Jane Roe" not in (x / "o-tag" / "measure.json").read_text()
+assert m.person_like("the console port was led by jane and rahul") and m.person_like("lead artist rahul drew the menus")
+assert not m.person_like("built by hand with the team") and not m.person_like("made by the studio for players")
+assert m.text_problems("census.summary", "see https://example.com/x for the build", set())
+assert m.text_problems("tags[0]", "owner:Jane Roe", set()) and not m.text_problems("tags[0]", "project:alpha", set())
+assert tw["label"].startswith("repo-") and tw["label"] != "tweaked", tw["label"]
+bd = L("o-det")
+assert bd["cutoffs"]["pre_chatgpt"]["label"] == "estimated", ("suspect dates soften every date count", bd["cutoffs"])
+gr = L("o-gradle")
+assert next(iter(gr["tree"]["languages"])) == "Kotlin" and "Batch" not in gr["tree"]["languages"] and "Shell" not in gr["tree"]["languages"], gr["tree"]["languages"]
+print("selftest: 0.8.3 tweaked ports, checkout's remote, cutoff cache, verify, old-dated tip, names, tags, labels, build wrappers OK")
+PYEOF3
 PY="$PY" bash "$HERE/tests/drift_selftest.sh"
 echo "selftest: passed"

@@ -1,0 +1,4 @@
+{
+  "status": "written",
+  "text": "This is a game client with a real history: 240 commits between 2020 and 2024. Under the hood it steps a simulation and a network layer, with 9 test files beside them. Three people kept it moving release after release, with 30 release tags along the way. Every commit was written before 2025, so this is years of human game-making, not a weekend of generated code."
+}

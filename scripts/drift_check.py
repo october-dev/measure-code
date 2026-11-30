@@ -45,10 +45,14 @@ REASONS = (
     "previous_sync_failed",           # the old run could not reach its remote
     "previous_commit_not_found",      # the commit the old run measured is no longer in the history (rewritten)
     "previous_unreadable",            # the previous measure.json is missing or not a measure-code result
+    "previous_unverifiable",          # its payload digest does not match, or it has no commit fingerprint: edited or incomplete
+    "previous_older_multi_branch",    # made before 0.8.1 on a repo with several branches: cherry-picked ports were counted
+                                      # twice and could flip commits to AI-assisted, which only a re-run corrects
+    "branch_choice_uncertain",        # URL mode could not size the branches, so the measured branch is not certain
 )
-FAIL_REASONS = ("sync_failed", "clone_failed", "no_commits_now")
-GAP_SHARE, GAP_MIN = 0.02, 10
-TREE_SHARE, TREE_MIN = 0.10, 500
+FAIL_REASONS = ("sync_failed", "clone_failed", "no_commits_now", "not_synced")
+GAP_SHARE, GAP_MIN, GAP_MIN_SMALL, SMALL_REPO = 0.02, 10, 5, 100
+TREE_SHARE, TREE_MIN, TREE_SHARE_MIN = 0.02, 500, 50
 
 
 def now() -> str:
@@ -148,13 +152,14 @@ def added_source_lines(repo: Path, old: str, new: str) -> int | None:
 def check(repo: Path | None, url: str | None, prev_path: Path, salt_file: Path | None, extra_remotes: list,
           no_sync: bool) -> dict:
     res = {"schema": SCHEMA, "tool": TOOL, "tool_version": VERSION, "checked_at": now(), "mode": "url" if url else "local",
-           "verdict": None, "reasons": [], "label": None,
-           "previous": {"file_sha256": None, "payload_digest": None, "tool_version": None, "commits": None,
+           "verdict": None, "reasons": [], "label": None, "sync_status": None,
+           "previous": {"file_sha256": None, "payload_digest": None, "payload_verified": None, "tool_version": None, "commits": None,
                         "history_policy": None, "status": None, "source_files": None, "code_lines": None},
            "now": {"branches": None, "commits_all_branches": None, "commits_default_branch": None,
                    "commits_fetched": None, "missing_from_previous": None, "missing_label": None,
                    "missing_on_other_branches": None, "branches_with_own_work": None, "primary_reason": None,
                    "previous_tree_commit": None, "source_lines_added_since_previous_tree": None,
+                   "branch_sizes": None,
                    "commit_dedupe": "not_run: raw counts (cherry-picked copies counted on each branch)"}}
     prev = None
     try:
@@ -166,12 +171,19 @@ def check(repo: Path | None, url: str | None, prev_path: Path, salt_file: Path |
         return res
     pv = res["previous"]
     g = prev.get("git") or {}
-    pv.update(payload_digest=(prev.get("provenance") or {}).get("payload_digest"), tool_version=prev.get("tool_version"),
+    pdig = (prev.get("provenance") or {}).get("payload_digest")
+    try:
+        pver = bool(pdig) and pdig == mc.payload_digest(prev)
+    except Exception:  # noqa: BLE001  (a malformed file is simply unverifiable)
+        pver = False
+    pv.update(payload_digest=pdig, payload_verified=pver, tool_version=prev.get("tool_version"),
               commits=g.get("commits"), history_policy=(prev.get("history_ref") or {}).get("measured"),
               status=prev.get("status"), source_files=(prev.get("tree") or {}).get("source_files"),
               code_lines=(prev.get("tree") or {}).get("code_lines_total"))
     res["label"] = prev.get("label")
     reasons = []
+    if not pver or not (prev.get("provenance") or {}).get("head_commit_fingerprint") and (g.get("commits") or 0):
+        reasons.append("previous_unverifiable")
     preasons = prev.get("status_reasons") or []
     if g.get("history_shallow") or "shallow_clone" in preasons:
         reasons.append("previous_shallow")
@@ -191,6 +203,7 @@ def check(repo: Path | None, url: str | None, prev_path: Path, salt_file: Path |
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
                 res["verdict"], res["reasons"] = "check_failed", ["clone_failed"]
                 return res
+            res["sync_status"] = "fetched"  # a fresh clone of the remote
             union = ["--branches", "--tags"]
             patterns = ["refs/heads"]
             head_sha = None
@@ -199,20 +212,24 @@ def check(repo: Path | None, url: str | None, prev_path: Path, salt_file: Path |
             except RuntimeError:
                 default_sha = None
             res["now"]["commits_fetched"] = None
-            sizes = False
+            sizes = blob_sizes_available(repo)
         else:
             repo = repo.resolve()
             counted, remotes, _why = mc.counted_remotes(repo, extra_remotes)
             sy = mc.sync_repo(repo, not no_sync, counted, remotes)
+            res["sync_status"] = sy["status"]
             res["now"]["commits_fetched"] = sy.get("commits_fetched")
             if sy["status"] in ("failed", "partly_fetched"):
                 res["verdict"], res["reasons"] = "check_failed", ["sync_failed"]
+                return res
+            if sy["status"] == "skipped":  # --no-sync: the remote may hold more, so nothing can be kept
+                res["verdict"], res["reasons"] = "check_failed", ["not_synced"]
                 return res
             try:
                 head_sha = git(repo, "rev-parse", "--verify", "-q", "HEAD^{commit}").strip()
             except RuntimeError:
                 head_sha = None
-            union = mc.union_revs(head_sha, counted, remotes)
+            union = mc.union_revs(head_sha, counted, remotes, repo)
             patterns = ["refs/heads"] + [f"refs/remotes/{r}" for r in counted]
             default_sha = sy.get("_default")
             sizes = not is_partial(repo)
@@ -230,6 +247,7 @@ def check(repo: Path | None, url: str | None, prev_path: Path, salt_file: Path |
             return res
         tips = tips_of(repo, patterns, head_sha, sizes)
         n["branches"] = len(tips)
+        n["branch_sizes"] = "bytes" if sizes else "file_counts"
         if default_sha:
             n["commits_default_branch"] = next((t["commits"] for t in tips if t["sha"] == default_sha), None)
         primary, why = mc.pick_primary(tips, default_sha, head_sha, lambda a, b: is_ancestor(repo, a, b))
@@ -261,9 +279,13 @@ def check(repo: Path | None, url: str | None, prev_path: Path, salt_file: Path |
         n["missing_from_previous"] = missing
         n["missing_on_other_branches"] = missing_other
 
-        if total > old_count and (total - old_count) >= GAP_MIN and (total - old_count) >= GAP_SHARE * max(old_count, 1) \
-                and (missing is None or missing >= GAP_MIN):
+        gap = missing if n["missing_label"] == "verified" else max(0, total - old_count)
+        if gap >= GAP_MIN or (old_count < SMALL_REPO and gap >= GAP_MIN_SMALL) or (gap >= 2 and gap >= GAP_SHARE * max(old_count, 1)):
             reasons.append("commits_missing")
+        if ver_tuple(pv["tool_version"]) < (0, 8, 1) and len(tips) > 1:
+            reasons.append("previous_older_multi_branch")
+        if not sizes and n["primary_reason"].startswith("largest_source_tree"):
+            reasons.append("branch_choice_uncertain")
         if (n["commits_fetched"] or 0) > 0 and (missing or 0) > 0:
             reasons.append("remote_had_unpulled_commits")
         others = [t for t in tips if t["sha"] != primary and not is_ancestor(repo, t["sha"], primary)]
@@ -280,17 +302,26 @@ def check(repo: Path | None, url: str | None, prev_path: Path, salt_file: Path |
                 added = added_source_lines(repo, old_tree, primary)
                 n["source_lines_added_since_previous_tree"] = added
                 base = pv["code_lines"] or 0
-                if added is not None:
-                    if n["previous_tree_commit"] == "other_branch" and (added >= TREE_MIN or added >= TREE_SHARE * base):
-                        reasons.append("tree_on_other_branch")
-                    elif n["previous_tree_commit"] == "behind_primary" and added >= TREE_MIN and added >= TREE_SHARE * base:
-                        reasons.append("tree_behind")
+                material = added is not None and added > 0 and (added >= TREE_MIN or base == 0
+                                                              or (added >= TREE_SHARE_MIN and added >= TREE_SHARE * base))
+                if added is None or material:
+                    reasons.append("tree_on_other_branch" if n["previous_tree_commit"] == "other_branch" else "tree_behind")
         res["reasons"] = [r for r in REASONS if r in reasons]
         res["verdict"] = "rerun" if res["reasons"] else "ok_keep"
         return res
     finally:
         if tmp:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+def blob_sizes_available(repo: Path) -> bool:
+    """Can a blob-less clone report sizes? `git ls-tree -l` asks the promisor remote for the missing objects in one
+    batch; if that works on the default commit, sizes are used for the branch choice."""
+    try:
+        git(repo, "ls-tree", "-r", "-l", "HEAD", timeout=1800)
+        return True
+    except RuntimeError:
+        return False
 
 
 def is_partial(repo: Path) -> bool:
@@ -333,8 +364,11 @@ def table(folder: Path) -> int:
             continue
         if d.get("schema") != SCHEMA:
             continue
+        mj = dj.parent / "measure.json"
+        if mj.exists() and (d.get("previous") or {}).get("file_sha256") != file_sha(mj):
+            continue  # the repo was measured again since this check: the old row no longer applies
         n, p = d.get("now") or {}, d.get("previous") or {}
-        rows.append({"repo": d.get("label") or dj.parent.name, "verdict": d.get("verdict"),
+        rows.append({"repo": d.get("label") or "repo", "verdict": d.get("verdict"),
                      "old_commits": p.get("commits"), "commits_all_branches": n.get("commits_all_branches"),
                      "missing_from_previous": n.get("missing_from_previous"), "missing_label": n.get("missing_label"),
                      "branches": n.get("branches"), "branches_with_own_work": n.get("branches_with_own_work"),
