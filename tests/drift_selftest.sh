@@ -39,6 +39,9 @@ drift "$WORK/c4" --previous "$WORK/out/code/d/measure.json"
 # 5 the old run was on a shallow clone
 mkrepo "$WORK/r5"; git clone -q --depth 1 "file://$WORK/r5" "$WORK/c5"; old "$WORK/c5" "$WORK/out/code/e"
 drift "$WORK/c5" --previous "$WORK/out/code/e/measure.json"
+# 7 an empty repo then and now keeps its result
+mkdir -p "$WORK/r7" && git -C "$WORK/r7" init -q -b main && git clone -q "file://$WORK/r7" "$WORK/c7" 2>/dev/null
+old "$WORK/c7" "$WORK/empty/code/g"; drift "$WORK/c7" --previous "$WORK/empty/code/g/measure.json"
 "$PY" "$D" --table "$WORK/out" >/dev/null
 "$PY" - "$WORK" <<'PYEOF'
 import json, sys, pathlib, hashlib
@@ -66,5 +69,7 @@ assert "4 to re-run" in t and "1 keep" in t, t
 import subprocess
 br = subprocess.run(["git", "-C", str(w / "c3"), "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True).stdout.strip()
 assert br == "main" and not (w / "c3" / "m1.py").exists(), "the checkout is never changed"
+g = json.loads((w / "empty/code/g/drift.json").read_text())
+assert g["verdict"] == "ok_keep", g
 print("drift selftest: OK")
 PYEOF

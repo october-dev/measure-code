@@ -223,7 +223,10 @@ def check(repo: Path | None, url: str | None, prev_path: Path, salt_file: Path |
         n = res["now"]
         n["commits_all_branches"] = total
         if not total:
-            res["verdict"], res["reasons"] = "check_failed", ["no_commits_now"]
+            if "previous_no_history" in reasons and not (g.get("commits") or 0):
+                res["verdict"], res["reasons"] = "ok_keep", []  # empty then, empty now
+            else:
+                res["verdict"], res["reasons"] = "check_failed", ["no_commits_now"]
             return res
         tips = tips_of(repo, patterns, head_sha, sizes)
         n["branches"] = len(tips)
