@@ -31,8 +31,11 @@ Writes into --out:
 `--verify <measure.json>` re-measures a copy of the repository and checks the
 stable figures, fingerprints and digests of an existing measure.json.
 
-No network calls are made by this script unless you pass --install (build
-commands otherwise run with offline settings). Authors are counted, never
+Network use: before measuring, a read-only `git fetch` from the repository's own
+remote (every branch and tag; nothing is pushed, the checkout is never changed;
+--no-sync turns it off), plus LFS downloads for Unreal/Unity projects measured
+on another branch, and --install if asked (build commands otherwise run with
+offline settings). Nothing is uploaded. Authors are counted, never
 named. Paths, commit messages, branch names and emails never reach the output:
 every string in the output must sit in a declared field, and the run refuses
 to write anything else.
@@ -60,7 +63,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 TOOL = "measure-code"
-VERSION = "0.8.0"
+VERSION = "0.8.1"
 SCHEMA = "october.measure/v1"
 SKETCH_K = 256
 TASK_KINDS = ("bugfix", "feature", "restructure", "exploratory")
@@ -98,10 +101,46 @@ GIT_ENV = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
 
 
 def git(repo: Path, *args: str, timeout: int = 3600) -> str:
-    out = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, check=False, env=GIT_ENV, timeout=timeout)
+    try:
+        out = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, check=False, env=GIT_ENV, timeout=timeout)
+    except subprocess.TimeoutExpired:  # a timeout is handled like any other git failure, so every stage degrades the same way
+        raise RuntimeError(f"git {args[0]} timed out")
     if out.returncode != 0:
         raise RuntimeError(f"git {args[0]} failed")
     return out.stdout.decode("utf-8", "replace")
+
+
+def git_records(repo: Path, rec: str, *args: str, timeout: int = 7200):
+    """Stream `git log` output record by record (split on rec) instead of holding the whole history in memory."""
+    import codecs
+    p = subprocess.Popen(["git", "-C", str(repo), *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=GIT_ENV)
+    dec = codecs.getincrementaldecoder("utf-8")("replace")
+    t0, pending = time.time(), []
+    try:
+        while True:
+            chunk = p.stdout.read(1 << 20)
+            if not chunk:
+                break
+            if time.time() - t0 > timeout:
+                p.kill()
+                raise RuntimeError(f"git {args[0]} timed out")
+            text = dec.decode(chunk)
+            if rec not in text:
+                pending.append(text)
+                continue
+            parts = ("".join(pending) + text).split(rec)
+            pending = [parts.pop()]
+            for part in parts:
+                yield part
+        tail = "".join(pending) + dec.decode(b"", final=True)
+        if tail:
+            yield tail
+    finally:
+        if p.poll() is None:
+            p.kill()
+        rc = p.wait()
+    if rc != 0:
+        raise RuntimeError(f"git {args[0]} failed")
 
 
 def pct(sorted_vals: list, q: float):
@@ -330,18 +369,26 @@ TASK_RULE = {"max_files": 30, "max_dirs": 4, "min_churn": 10, "max_churn": 8000}
 
 
 def repo_state(repo: Path) -> dict:
-    """is_git, has_commits, subtree (repo is a folder inside a larger work tree)."""
-    st = {"is_git": False, "has_commits": False, "subtree": False}
+    """is_git, has_commits, bare (no work tree: a bare or mirror clone), subtree (repo is a folder inside a larger work
+    tree) and prefix (that folder's path inside it)."""
+    st = {"is_git": False, "has_commits": False, "subtree": False, "bare": False, "prefix": ""}
     try:
         git(repo, "rev-parse", "--git-dir")
     except (RuntimeError, OSError):
         return st
     st["is_git"] = True
     try:
-        top = Path(git(repo, "rev-parse", "--show-toplevel").strip()).resolve()
-        st["subtree"] = top != repo.resolve()
+        st["bare"] = git(repo, "rev-parse", "--is-bare-repository").strip() == "true"
     except RuntimeError:
         pass
+    if not st["bare"]:
+        try:
+            # --show-prefix is empty at the top of the work tree; comparing paths would misread a differently-cased path
+            # on a case-insensitive disk as a subfolder
+            st["prefix"] = git(repo, "rev-parse", "--show-prefix").strip().rstrip("/")
+            st["subtree"] = bool(st["prefix"])
+        except RuntimeError:
+            pass
     try:
         git(repo, "rev-parse", "--verify", "-q", "HEAD^{commit}")
         st["has_commits"] = True
@@ -350,19 +397,80 @@ def repo_state(repo: Path) -> dict:
     return st
 
 
-ALL_REFS = ("--branches", "--remotes", "--tags")
+NET_TIMEOUT = 1800  # seconds per remote for a fetch
 
 
-def sync_repo(repo: Path, enabled: bool, timeout: int = 3600) -> dict:
-    """Bring the local copy up to date before measuring: fetch every branch and tag from every remote (whatever refspec
-    the clone was made with, so single-branch clones get all branches) and unshallow a shallow clone. Only refs and
-    objects change; the working tree, the checked-out branch and local commits are never touched. Nothing is pushed."""
-    out = {"status": "skipped", "remotes": 0, "remotes_fetched": 0, "was_shallow": False, "unshallowed": False,
-           "commits_before": None, "commits_after": None, "commits_fetched": None, "local_branches_behind_remote": None,
-           "note": None}
+def net_env() -> dict:
+    """Never wait for a person: no terminal or GUI credential prompts, SSH in batch mode with a connect timeout."""
+    env = {**GIT_ENV, "GCM_INTERACTIVE": "never"}
+    if not os.environ.get("GIT_SSH_COMMAND") and not os.environ.get("GIT_SSH"):
+        env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30"
+    return env
+
+
+NET_OPTS = ("-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=120", "-c", "credential.interactive=false")
+
+
+def git_net(repo: Path, *args: str, timeout: int = NET_TIMEOUT) -> str:
+    try:
+        out = subprocess.run(["git", *NET_OPTS, "-C", str(repo), *args], capture_output=True, check=False,
+                             env=net_env(), timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"git {args[0]} timed out")
+    if out.returncode != 0:
+        raise RuntimeError(f"git {args[0]} failed")
+    return out.stdout.decode("utf-8", "replace")
+
+
+def counted_remotes(repo: Path, extra: list) -> tuple:
+    """The studio's own remote is counted: origin, else the remote the checked-out branch tracks, else the remote most
+    local branches track, else the only remote. Others (an engine's upstream, a fork source) only with --remote."""
+    try:
+        remotes = sorted(r for r in git(repo, "remote").split() if r)
+    except RuntimeError:
+        remotes = []
+    base, why = None, None
+    if "origin" in remotes:
+        base, why = "origin", "origin"
+    else:
+        try:
+            up = git(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}").strip()
+            if up.split("/")[0] in remotes:
+                base, why = up.split("/")[0], "upstream_of_checkout"
+        except RuntimeError:
+            pass
+        if not base and remotes:
+            try:
+                tracked = Counter(x.split("/")[0] for x in git(repo, "for-each-ref", "--format=%(upstream:short)",
+                                                               "refs/heads").split() if x)
+            except RuntimeError:
+                tracked = Counter()
+            best = [r for r, _ in tracked.most_common() if r in remotes]
+            base, why = (best[0], "most_tracked") if best else (remotes[0] if len(remotes) == 1 else sorted(remotes)[0],
+                                                                 "only_remote" if len(remotes) == 1 else "first_by_name")
+    counted = ([base] if base else []) + [r for r in extra if r in remotes and r != base]
+    return counted, remotes, why
+
+
+def union_revs(head_sha, counted: list, remotes: list) -> list:
+    """Every local branch, the counted remotes' branches, the checked-out commit (even when detached) and, when every
+    remote is counted, the tags. Each commit once."""
+    revs = ([head_sha] if head_sha else []) + ["--branches"] + [f"--remotes={r}" for r in counted]
+    if set(counted) == set(remotes):
+        revs.append("--tags")
+    return revs
+
+
+def sync_repo(repo: Path, enabled: bool, counted: list, remotes: list, timeout: int = NET_TIMEOUT) -> dict:
+    """Bring the local copy up to date before measuring: fetch every branch and tag of the counted remotes (whatever
+    refspec the clone was made with, so single-branch clones get all branches) and complete a shallow clone. Nothing is
+    pruned, the working tree, the checked-out branch and local commits are never touched, and nothing is pushed."""
+    out = {"status": "skipped", "remotes": len(remotes), "remotes_counted": len(counted), "remotes_fetched": 0,
+           "was_shallow": False, "unshallowed": False, "commits_before": None, "commits_after": None,
+           "commits_fetched": None, "local_branches_behind_remote": None, "note": None, "_default": None}
     def total():
         try:
-            return int(git(repo, "rev-list", "--count", *ALL_REFS).strip() or 0)
+            return int(git(repo, "rev-list", "--count", "--branches", *[f"--remotes={r}" for r in counted]).strip() or 0)
         except RuntimeError:
             return None
     try:
@@ -371,159 +479,322 @@ def sync_repo(repo: Path, enabled: bool, timeout: int = 3600) -> dict:
         pass
     if not enabled:
         out["note"] = "--no-sync: local refs measured as they are; they may be behind the remote"
-        return out
-    try:
-        remotes = [r for r in git(repo, "remote").split() if r]
-    except RuntimeError:
-        remotes = []
-    out["remotes"] = len(remotes)
-    if not remotes:
+    elif not counted:
         out["status"] = "no_remote"
         out["note"] = "no remote configured: local branches measured as they are"
-        return out
-    out["commits_before"] = total()
-    for r in remotes:
-        args = ["fetch", "--prune", "--tags", "--no-recurse-submodules", "--quiet"]
-        if out["was_shallow"] and not out["unshallowed"]:
-            args.append("--unshallow")
-        args += [r, f"+refs/heads/*:refs/remotes/{r}/*"]
+    else:
+        out["commits_before"] = total()
+        for r in counted:
+            args = ["fetch", "--tags", "--no-recurse-submodules", "--quiet"]
+            if out["was_shallow"] and not out["unshallowed"]:
+                args.append("--unshallow")
+            args += [r, f"+refs/heads/*:refs/remotes/{r}/*"]
+            try:
+                git_net(repo, *args, timeout=timeout)
+                out["remotes_fetched"] += 1
+                out["unshallowed"] |= "--unshallow" in args
+            except RuntimeError:
+                if "--unshallow" in args:
+                    try:
+                        git_net(repo, *[x for x in args if x != "--unshallow"], timeout=timeout)
+                        out["remotes_fetched"] += 1
+                    except RuntimeError:
+                        pass
+        out["commits_after"] = total()
+        if out["commits_before"] is not None and out["commits_after"] is not None:
+            out["commits_fetched"] = max(0, out["commits_after"] - out["commits_before"])
+        out["status"] = "fetched" if out["remotes_fetched"] == len(counted) else (
+            "partly_fetched" if out["remotes_fetched"] else "failed")
+        if out["status"] != "fetched":
+            out["note"] = "a remote could not be reached (offline, no access or no credentials): the remote may hold commits not measured"
+        try:  # the remote's default branch, asked over the network
+            for line in git_net(repo, "ls-remote", "--symref", counted[0], "HEAD", timeout=120).splitlines():
+                if line.startswith("ref: refs/heads/") and line.endswith("\tHEAD"):
+                    name = line[len("ref: refs/heads/"):-len("\tHEAD")]
+                    out["_default"] = git(repo, "rev-parse", "--verify", "-q", f"refs/remotes/{counted[0]}/{name}^{{commit}}").strip()
+        except RuntimeError:
+            pass
+    if not out["_default"] and counted:  # offline: the remote HEAD recorded at clone time
         try:
-            git(repo, *args, timeout=timeout)
-            out["remotes_fetched"] += 1
-            if "--unshallow" in args:
-                out["unshallowed"] = True
-        except (RuntimeError, subprocess.TimeoutExpired):
-            if "--unshallow" in args:  # a remote that is not the clone source may refuse --unshallow; try plain
-                try:
-                    git(repo, *[x for x in args if x != "--unshallow"], timeout=timeout)
-                    out["remotes_fetched"] += 1
-                except (RuntimeError, subprocess.TimeoutExpired):
-                    pass
-    out["commits_after"] = total()
-    if out["commits_before"] is not None and out["commits_after"] is not None:
-        out["commits_fetched"] = max(0, out["commits_after"] - out["commits_before"])
+            out["_default"] = git(repo, "rev-parse", "--verify", "-q", f"refs/remotes/{counted[0]}/HEAD^{{commit}}").strip()
+        except RuntimeError:
+            pass
     try:
         track = git(repo, "for-each-ref", "--format=%(upstream:track)", "refs/heads")
         out["local_branches_behind_remote"] = sum(1 for t in track.splitlines() if "behind" in t)
     except RuntimeError:
         pass
-    out["status"] = "fetched" if out["remotes_fetched"] == len(remotes) else ("partly_fetched" if out["remotes_fetched"] else "failed")
-    if out["status"] != "fetched":
-        out["note"] = "a remote could not be reached (offline, no access or no credentials): the remote may hold commits not measured"
     return out
 
 
-def branch_tips(repo: Path) -> list:
-    """Distinct commit tips of local and remote-tracking branches, with commit counts (no names kept)."""
+def source_size(repo: Path, sha: str) -> tuple:
+    """(source files, source bytes) in a commit's tree, third-party, generated and test files left out. Relative to the
+    measured folder."""
+    files = size = 0
     try:
-        raw = git(repo, "for-each-ref", "--format=%(objectname) %(objecttype) %(refname)", "refs/heads", "refs/remotes")
+        raw = git(repo, "ls-tree", "-r", "-l", "-z", sha)
     except RuntimeError:
-        return []
-    tips = {}
+        return 0, 0
+    for entry in raw.split("\0"):
+        meta, _, path = entry.partition("\t")
+        f = meta.split()
+        if len(f) < 4 or f[1] != "blob" or not f[3].isdigit():
+            continue
+        if Path(path).suffix.lower() in LANG_BY_EXT and not vendor_kind(path) and not is_test_path(path):
+            files += 1
+            size += int(f[3])
+    return files, size
+
+
+def branch_tips(repo: Path, counted: list, head_sha, pathspec: list, max_tips: int = 200) -> list:
+    """Distinct commit tips of local branches, the counted remotes' branches and the checkout (detached included), with
+    commit and source counts (no names kept)."""
+    pats = ["refs/heads"] + [f"refs/remotes/{r}" for r in counted]
+    try:
+        raw = git(repo, "for-each-ref", "--sort=-committerdate", "--format=%(objectname) %(objecttype) %(refname)", *pats)
+    except RuntimeError:
+        raw = ""
+    order = [head_sha] if head_sha else []
     for line in raw.splitlines():
         sha, typ, name = (line.split(" ", 2) + ["", ""])[:3]
-        if typ != "commit" or name.endswith("/HEAD") or sha in tips:
-            continue
+        if typ == "commit" and not name.endswith("/HEAD") and sha not in order:
+            order.append(sha)
+    tips = []
+    for sha in order[:max_tips]:
         try:
-            n = int(git(repo, "rev-list", "--count", sha).strip() or 0)
+            n = int(git(repo, "rev-list", "--count", sha, *pathspec).strip() or 0)
         except RuntimeError:
             n = 0
-        tips[sha] = n
-    return [{"sha": k, "commits": v} for k, v in tips.items()]
+        sf, sb = source_size(repo, sha)
+        tips.append({"sha": sha, "commits": n, "source_files": sf, "source_bytes": sb})
+    return tips
 
 
-def pick_primary(repo: Path, head_sha: str | None) -> tuple:
-    """The branch whose tree is measured: the tip with the most commits (HEAD wins ties). Fixes an empty 'main' next to
-    a full 'master', and a checkout that is behind its remote."""
-    tips = branch_tips(repo)
+def pick_primary(tips: list, default_sha, head_sha, contains=None) -> tuple:
+    """The branch whose files are measured. The remote's default branch (or, with no remote, the checkout) wins unless
+    it holds no source or is trivially small: under 20% of the largest branch's source and under 20% of its commits.
+    Otherwise the branch with the most source, then the most commits; ties broken by commit id, so runs agree."""
     if not tips:
-        return head_sha, tips
-    best = max(tips, key=lambda t: (t["commits"], t["sha"] == head_sha))
-    return best["sha"], tips
+        return head_sha, "no_branches"
+    with_src = [t for t in tips if t["source_files"]] or tips
+    best = max(with_src, key=lambda t: (t["source_bytes"], t["commits"], t["sha"] == default_sha, t["sha"] == head_sha, t["sha"]))
+    pref_sha, pref_why = (default_sha, "remote_default") if default_sha else (head_sha, "checkout")
+    if default_sha and head_sha and head_sha != default_sha and contains and contains(default_sha, head_sha):
+        pref_sha, pref_why = head_sha, "checkout_ahead_of_remote_default"  # local commits not pushed yet
+    pref = next((t for t in tips if t["sha"] == pref_sha), None)
+    if pref and pref["source_files"] and not (pref["source_bytes"] < 0.2 * best["source_bytes"]
+                                              and pref["commits"] < 0.2 * best["commits"]):
+        return pref["sha"], pref_why
+    return best["sha"], ("largest_source_tree" if pref is None else f"largest_source_tree ({pref_why.replace('_', ' ')} is empty or trivially small)")
 
 
-def other_branches(repo: Path, primary: str, tips: list, max_branches: int = 60) -> dict:
-    """Work that lives only on other branches (platform ports, console branches): per branch, commits not in the
-    measured branch and source lines added since the branch point (third-party, generated and test files left out)."""
-    rows = []
-    for t in sorted(tips, key=lambda t: -t["commits"]):
+def rev_list(repo: Path, *args: str) -> list:
+    try:
+        return [x for x in git(repo, "rev-list", *args).split() if x]
+    except RuntimeError:
+        return []
+
+
+def patch_ids(repo: Path, args: list, timeout: int) -> dict:
+    """{commit: stable patch id} for the non-merge commits `git log args` lists."""
+    t0 = time.time()
+    p1 = subprocess.Popen(["git", "-C", str(repo), "log", "-p", "--no-merges", "--no-color", "--no-ext-diff",
+                           "--no-renames", "--format=commit %H", *args], stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, env=GIT_ENV)
+    p2 = subprocess.Popen(["git", "-C", str(repo), "patch-id", "--stable"], stdin=p1.stdout, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, env=GIT_ENV)
+    p1.stdout.close()
+    try:
+        raw, _ = p2.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        p1.kill()
+        p2.kill()
+        raise RuntimeError("git patch-id timed out")
+    p1.wait()
+    out = {}
+    for line in raw.decode("utf-8", "replace").splitlines():
+        pid, _, sha = line.partition(" ")
+        if sha:
+            out[sha.strip()] = pid
+    return out
+
+
+def duplicate_patches(repo: Path, union: list, primary: str, timeout: int = 3600) -> dict:
+    """Cherry-picked copies (a platform port carrying the same change, a rebased branch): non-merge commits outside the
+    measured branch whose patch already exists on it, or on another branch, are counted once."""
+    res = {"status": "none", "duplicates": 0, "_skip": []}
+    extras = rev_list(repo, "--no-merges", *union, "--not", primary)
+    if not extras:
+        return res
+    try:
+        xid = patch_ids(repo, [*union, "--not", primary], timeout)
+        ats = {}
+        for line in git(repo, "log", "--no-merges", "--format=%H %at", *union, "--not", primary).splitlines():
+            s, _, t = line.partition(" ")
+            ats[s] = int(t) if t.strip().isdigit() else 0
+        since = min(ats.values() or [0]) - 86400
+        pid = patch_ids(repo, [f"--since={since}", primary], timeout)
+    except RuntimeError:
+        res["status"] = "timed_out"
+        return res
+    seen = set(pid.values())
+    skip = []
+    for sha in sorted(xid, key=lambda s: (ats.get(s, 0), s)):
+        p = xid[sha]
+        if p in seen:
+            skip.append(sha)
+        else:
+            seen.add(p)
+    res.update(status="checked", duplicates=len(skip), _skip=skip)
+    return res
+
+
+WT_LFS: dict = {}
+
+
+def cleanup_worktrees(repo: Path, out: Path) -> None:
+    """Remove temporary worktrees a killed earlier run left in <out>/.state, and git's record of them."""
+    for d in list((out / ".state").glob("wt-*")) + list((out / ".state").glob("worktree-*")):
+        subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(d)], capture_output=True, env=GIT_ENV)
+        shutil.rmtree(d, ignore_errors=True)
+    subprocess.run(["git", "-C", str(repo), "worktree", "prune"], capture_output=True, env=GIT_ENV)
+
+
+def make_worktree(repo: Path, out: Path, sha: str, state: dict) -> tuple:
+    """A temporary, detached checkout of the measured branch inside <out>/.state, removed on exit, Ctrl-C, SIGTERM or
+    SIGHUP (and at the start of the next run if the process was killed). The user's checkout is never changed. LFS files
+    are fetched for Unreal and Unity projects when git-lfs is installed."""
+    import atexit
+    import signal
+    wt = out / ".state" / f"wt-{sha[:8]}"
+    wt.parent.mkdir(parents=True, exist_ok=True)
+    env = {**GIT_ENV, "GIT_LFS_SKIP_SMUDGE": "1"}
+    try:
+        r = subprocess.run(["git", "-c", "core.longpaths=true", "-C", str(repo), "worktree", "add", "--detach", "--force",
+                            str(wt), sha], capture_output=True, env=env, timeout=7200)
+    except subprocess.TimeoutExpired:
+        shutil.rmtree(wt, ignore_errors=True)
+        return None, "checkout timed out"
+    if r.returncode != 0:
+        shutil.rmtree(wt, ignore_errors=True)
+        subprocess.run(["git", "-C", str(repo), "worktree", "prune"], capture_output=True, env=GIT_ENV)
+        return None, "git worktree add failed (disk space, permissions or path length)"
+    def remove(*_a):
+        subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(wt)], capture_output=True, env=GIT_ENV)
+        shutil.rmtree(wt, ignore_errors=True)
+        subprocess.run(["git", "-C", str(repo), "worktree", "prune"], capture_output=True, env=GIT_ENV)
+    atexit.register(remove)
+    for sig in ("SIGTERM", "SIGINT", "SIGHUP"):
+        if hasattr(signal, sig):
+            try:
+                signal.signal(getattr(signal, sig), lambda signum, frame: (remove(), sys.exit(128 + signum)))
+            except (ValueError, OSError):
+                pass
+    try:
+        names = set(git(wt, "ls-files").splitlines())
+        attrs = (wt / ".gitattributes").read_text("utf-8", "replace") if (wt / ".gitattributes").exists() else ""
+    except (RuntimeError, OSError):
+        names, attrs = set(), ""
+    engine = any(n.endswith(".uproject") for n in names) or any(n.startswith("ProjectSettings/") for n in names)
+    if engine and "filter=lfs" in attrs:
+        if shutil.which("git-lfs"):
+            try:
+                subprocess.run(["git", *NET_OPTS, "-C", str(wt), "lfs", "pull"], capture_output=True, env=net_env(),
+                               timeout=7200, check=True)
+                WT_LFS["status"] = "pulled"
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                WT_LFS["status"] = "pull_failed"
+        else:
+            WT_LFS["status"] = "git_lfs_missing"
+    return wt, None
+
+
+SKIP_COMMITS: set = set()  # patch-equivalent copies left out of every count (filled before the history stages)
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
+def other_branches(repo: Path, primary: str, tips: list, union: list, pathspec: list, max_branches: int = 60,
+                   max_files: int = 5000) -> dict:
+    """Work that lives only on other branches (platform ports, console branches): per branch, commits not on the
+    measured branch (cherry-picked copies left out) and source lines it adds that the measured branch does not already
+    hold at the same path. Each added line is counted once across branches, so squash-merged and copied work is not
+    counted again."""
+    rows, seen, primary_lines, files_read = [], set(), {}, 0
+    for t in sorted(tips, key=lambda t: (-t["commits"], t["sha"])):
         if t["sha"] == primary:
             continue
-        try:
-            only = int(git(repo, "rev-list", "--count", f"{primary}..{t['sha']}").strip() or 0)
-        except RuntimeError:
+        only = [c for c in rev_list(repo, "--no-merges", f"{primary}..{t['sha']}", *pathspec) if c not in SKIP_COMMITS]
+        if not only:
             continue
-        if only == 0:
-            continue
-        row = {"commits_not_in_measured_branch": only, "source_lines_added": None, "last_commit": None}
+        row = {"commits_not_in_measured_branch": len(only), "source_lines_added": None, "last_commit": None}
         if len(rows) < max_branches:
             try:
                 try:
                     base = git(repo, "merge-base", primary, t["sha"]).strip()
                 except RuntimeError:  # unrelated history (an orphan branch): everything on it is its own
-                    base = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-                added = 0
-                for line in git(repo, "diff", "--numstat", "--no-renames", base, t["sha"], timeout=1800).splitlines():
-                    a_, _, rest = line.partition("\t")
-                    path = rest.partition("\t")[2]
-                    if a_.isdigit() and Path(path).suffix.lower() in LANG_BY_EXT and not vendor_kind(path) and not is_test_path(path):
-                        added += int(a_)
+                    base = EMPTY_TREE
+                diff = git(repo, "diff", "-U0", "--no-renames", "--no-color", "--no-ext-diff", base, t["sha"], *pathspec,
+                           timeout=1800)
+                added, path = 0, None
+                for line in diff.splitlines():
+                    if line.startswith("+++ "):
+                        p = line[4:]
+                        path = p[2:] if p.startswith("b/") else None
+                        if path and (Path(path).suffix.lower() not in LANG_BY_EXT or vendor_kind(path) or is_test_path(path)):
+                            path = None
+                        if path and path not in primary_lines and files_read < max_files:
+                            files_read += 1
+                            try:
+                                primary_lines[path] = {x.strip() for x in git(repo, "show", f"{primary}:{path}").splitlines()}
+                            except RuntimeError:
+                                primary_lines[path] = set()
+                        continue
+                    if path and line.startswith("+"):
+                        s = line[1:].strip()
+                        if s and s not in primary_lines.get(path, ()) and (path, s) not in seen:
+                            seen.add((path, s))
+                            added += 1
                 row["source_lines_added"] = added
-            except (RuntimeError, subprocess.TimeoutExpired):
+            except RuntimeError:
                 pass
         try:
             row["last_commit"] = iso_day(int(git(repo, "log", "-1", "--format=%ct", t["sha"]).strip()))
         except (RuntimeError, ValueError):
             pass
         rows.append(row)
-    try:
-        only_total = int(git(repo, "rev-list", "--count", "--branches", "--remotes", "--not", primary).strip() or 0)
-    except RuntimeError:
-        only_total = None
+    only_total = len([c for c in rev_list(repo, "--no-merges", *union, "--not", primary, *pathspec) if c not in SKIP_COMMITS])
     lines = [r["source_lines_added"] for r in rows if r["source_lines_added"] is not None]
     return {"branches_with_own_work": len(rows), "commits_only_on_other_branches": only_total,
             "source_lines_added_on_other_branches": sum(lines) if rows else 0,
             "source_lines_label": "estimated", "source_lines_method":
-                "per branch: lines added in source files since its branch point with the measured branch (git diff --numstat), "
-                "third-party, generated and test files left out; branches may overlap, so the sum is an upper estimate",
+                "non-blank lines added in source files on each branch since its branch point with the measured branch, "
+                "minus lines the measured branch already holds at the same path, each line counted once across branches; "
+                "third-party, generated and test files left out",
             "per_branch": rows}
 
 
-def choose_ref(repo: Path, policy: str, pathspec: list, max_refs: int = 200) -> dict:
-    """Find where the real history lives. Counts commits on HEAD and on every local and remote branch
-    (no names are kept). policy auto measures the deepest branch when it is clearly deeper than HEAD."""
+def choose_ref(repo: Path, policy: str, pathspec: list, union: list, tips: list, head_sha, skip: int = 0) -> dict:
+    """History to count. all (default) = the union of every counted branch, the checkout and tags, each commit once
+    and cherry-picked copies once; auto = the deepest single branch; head = the checkout only."""
     def count(*rev):
         try:
             return int(git(repo, "rev-list", "--count", *rev, *pathspec).strip() or 0)
         except RuntimeError:
             return 0
-    head = count("HEAD")
-    out = {"policy": policy, "refs_considered": 0, "head_commits": head, "deepest_ref_commits": head,
-           "measured": "head", "measured_commits": head, "_rev": ["HEAD"]}
+    head = count(head_sha or "HEAD")
+    best = max(tips, key=lambda t: (t["commits"], t["sha"]), default=None)
+    out = {"policy": policy, "refs_considered": len(tips), "head_commits": head,
+           "deepest_ref_commits": best["commits"] if best else head, "measured": "head", "measured_commits": head,
+           "_rev": [head_sha or "HEAD"]}
+    out["deeper_ref_exists"] = bool(best and best["commits"] >= head * 1.25 and best["commits"] - head >= 10)
     if policy == "all":
-        out.update(measured="all_refs", _rev=list(ALL_REFS), measured_commits=count(*ALL_REFS))
-        return out
-    try:
-        raw = git(repo, "for-each-ref", "--sort=-committerdate", "--format=%(objectname) %(objecttype)", "refs/heads", "refs/remotes")
-    except RuntimeError:
-        raw = ""
-    shas = []
-    for line in raw.splitlines():
-        sha, _, typ = line.partition(" ")
-        if typ == "commit" and sha not in shas:
-            shas.append(sha)
-    shas = shas[:max_refs]
-    out["refs_considered"] = len(shas)
-    best_sha, best = None, head
-    for sha in shas:
-        n = count(sha)
-        if n > best:
-            best_sha, best = sha, n
-    out["deepest_ref_commits"] = best
-    out["deeper_ref_exists"] = best_sha is not None and best >= head * 1.25 and best - head >= 10
-    if policy == "auto" and out["deeper_ref_exists"]:
-        out.update(measured="deepest_branch", measured_commits=best, _rev=[best_sha])
+        raw = count(*union)
+        out.update(measured="all_refs", _rev=list(union), commits_raw=raw, duplicate_patch_commits=skip,
+                   measured_commits=raw - skip)
+    elif policy == "auto" and out["deeper_ref_exists"]:
+        out.update(measured="deepest_branch", measured_commits=best["commits"], _rev=[best["sha"]])
     return out
+
 
 
 HISTORY_KEYS_KEPT_WHEN_SHALLOW = {"commits", "merge_commits", "non_merge_commits", "last_commit", "recency_days", "tags",
@@ -591,7 +862,7 @@ def stage_git(repo: Path, cutoff: str, rev: list, with_files: bool, pathspec: li
     args = ["log", f"--format={fmt}", "--date-order"]
     if with_files:
         args += ["--numstat", "--no-renames"]
-    raw = git(repo, *args, *rev, *pathspec)
+    raw = git_records(repo, rec, *args, *rev, *pathspec)
     cutoff_ts = dt.datetime.strptime(cutoff, "%Y-%m-%d").replace(tzinfo=dt.timezone.utc).timestamp()
     commits = merges = bot_commits = pre_cutoff = 0
     roots, shas, root_files = [], [], 0
@@ -603,7 +874,7 @@ def stage_git(repo: Path, cutoff: str, rev: list, with_files: bool, pathspec: li
     task = Counter()
     ai_coauthored = ai_agent = 0
     conventional = recent_subjects = 0
-    for block in raw.split(rec):
+    for block in raw:
         if not block.strip():
             continue
         head, _, files_blob = block.partition("\n")
@@ -611,6 +882,8 @@ def stage_git(repo: Path, cutoff: str, rev: list, with_files: bool, pathspec: li
         if len(fields) < 10:
             continue
         sha, parents, email, name, at, ct, cemail, cname, subject, trailers = fields[:10]
+        if sha in SKIP_COMMITS:
+            continue
         commits += 1
         shas.append(sha)
         plist = parents.split()
@@ -1392,7 +1665,8 @@ def stage_build(repo: Path, level: str, timeout: int, tests: dict, install: bool
     if pv:
         engine = "unity"
         m = re.search(r"m_EditorVersion:\s*([\w.]+)", (repo / pv).read_text("utf-8", "replace"))
-        engine_version = m.group(1) if m else None
+        m = re.match(r"\d{4}\.\d+\.\d+[abfpx]?\d*", m.group(1)) if m else None  # a Unity version, nothing else
+        engine_version = m.group(0) if m else None
     elif any(p.endswith(".uproject") for p in names):
         engine = "unreal"
         up = next(p for p in names if p.endswith(".uproject"))
@@ -1608,9 +1882,9 @@ def commit_ids(repo: Path, rev: list, pathspec: list, salt: str) -> list:
     """[(id, author day)] for every commit in the measured history: the same commit gets the same id in a fork, copy
     or mirror measured with the same salt, so a studio can count it once."""
     out = []
-    for line in git(repo, "log", "--format=%H %at", *rev, *pathspec).splitlines():
+    for line in git_records(repo, "\n", "log", "--format=%H %at", *rev, *pathspec):
         sha, _, at = line.partition(" ")
-        if sha:
+        if sha and sha not in SKIP_COMMITS:
             out.append((id_hash(salt, "commit", sha), iso_day(int(at)) if at.strip().isdigit() else "unknown"))
     return out
 
@@ -1649,7 +1923,7 @@ def stage_people(repo: Path, rev: list, pathspec: list, cutoff: str, cutoff_earl
     """Unique people per year with identities merged (same email, a GitHub noreply login, or the same normalised name),
     active person-months, commits naming ticket keys, and the pre-ChatGPT count. Only hashed keys and counts leave."""
     sep, rec = "\x1f", "\x1e"
-    raw = git(repo, "log", f"--format={rec}%H{sep}%P{sep}%ae{sep}%an{sep}%at{sep}%ct{sep}%s{sep}%b", *rev, *pathspec)
+    raw = git_records(repo, rec, "log", f"--format={rec}%H{sep}%P{sep}%ae{sep}%an{sep}%at{sep}%ct{sep}%s{sep}%b", *rev, *pathspec)
     ts_of = lambda d: dt.datetime.strptime(d, "%Y-%m-%d").replace(tzinfo=dt.timezone.utc).timestamp()  # noqa: E731
     c25, c22 = ts_of(cutoff), ts_of(cutoff_early)
     parent = {}
@@ -1665,13 +1939,15 @@ def stage_people(repo: Path, rev: list, pathspec: list, cutoff: str, cutoff_earl
     with_ref = fix_with_ref = 0
     pat_commits, pat_keys = Counter(), defaultdict(set)
     key_hashes = set()
-    for block in raw.split(rec):
+    for block in raw:
         if not block.strip():
             continue
         f = block.split(sep, 7)
         if len(f) < 8:
             continue
         sha, parents, email, name, at, ct, subject, body = f
+        if sha in SKIP_COMMITS:
+            continue
         commits += 1
         ts = float(at or ct or 0)
         pre25 += ts < c25
@@ -1814,12 +2090,39 @@ def pace_stats(counts: list) -> dict:
             "p90_commits_per_person_day": pct(s, 0.9) if s else None, "max_commits_per_person_day": s[-1] if s else None}
 
 
+def stage_dates(repo: Path, rev: list, pathspec: list, max_skew_days: int = 30) -> dict:
+    """Author dates are set by the committer's machine and can be backdated. A commit is suspect when its author date is
+    more than a day before a parent's commit date, or more than max_skew_days away from its own commit date (old work
+    rebased or imported). Cutoff shares and buckets that rely on author dates become estimated when any is found."""
+    rows = {}
+    for line in git_records(repo, "\n", "log", "--format=%H %at %ct %P", *rev, *pathspec):
+        f = line.split()
+        if len(f) >= 3 and f[0] not in SKIP_COMMITS:
+            rows[f[0]] = (int(f[1]), int(f[2]), f[3:])
+    ct_of = {}
+    try:
+        for line in git_records(repo, "\n", "log", "--format=%H %ct", *rev):
+            sha, _, ct = line.partition(" ")
+            if ct.strip().isdigit():
+                ct_of[sha] = int(ct)
+    except RuntimeError:
+        pass
+    skew = before_parent = 0
+    for sha, (at, ct, parents) in rows.items():
+        if abs(at - ct) > max_skew_days * 86400:
+            skew += 1
+        elif any(at < ct_of.get(p_, 0) - 86400 for p_ in parents):
+            before_parent += 1
+    return {"commits_checked": len(rows), "suspect_commits": skew + before_parent, "author_commit_gap_over_limit": skew,
+            "author_date_before_parent": before_parent, "max_skew_days": max_skew_days}
+
+
 def stage_ai(repo: Path, rev: list, pathspec: list, cutoff: str, cutoff_early: str, threshold: int = PACE_THRESHOLD) -> dict:
     """Per commit: explicit AI marks, the author's person-day pace and the bucket. Per repo: counts, shares, pace
     statistics, first signals, AI config files by first-added date, and a verdict per month and year."""
     sep, rec = "\x1f", "\x1e"
-    raw = git(repo, "log", f"--format={rec}%H{sep}%P{sep}%ae{sep}%an{sep}%ce{sep}%cn{sep}%at{sep}%ct{sep}%ai{sep}%B",
-              *rev, *pathspec)
+    raw = git_records(repo, rec, "log", f"--format={rec}%H{sep}%P{sep}%ae{sep}%an{sep}%ce{sep}%cn{sep}%at{sep}%ct{sep}%ai{sep}%B",
+                      *rev, *pathspec)
     ts_of = lambda d: dt.datetime.strptime(d, "%Y-%m-%d").replace(tzinfo=dt.timezone.utc).timestamp()  # noqa: E731
     c25, c22 = ts_of(cutoff), ts_of(cutoff_early)
     parent = {}
@@ -1832,13 +2135,15 @@ def stage_ai(repo: Path, rev: list, pathspec: list, cutoff: str, cutoff_early: s
 
     commits = []  # (sha, ts, local day, person root or None, merge, bot, marks)
     ident_root = {}
-    for block in raw.split(rec):
+    for block in raw:
         if not block.strip():
             continue
         f = block.split(sep, 9)
         if len(f) < 10:
             continue
         sha, parents, email, name, cemail, cname, at, ct, local, body = f
+        if sha in SKIP_COMMITS:
+            continue
         ts = float(at or ct or 0)
         marks = ai_marks(body)
         if ai_identity(name, email):
@@ -3117,7 +3422,7 @@ def task_block(sig: dict | None, reason: str = "not run in simple mode") -> dict
 # (the default --build detect) is not one of them; it is recorded as status_info.build = "not_requested".
 STATUS_REASONS = ("simple_mode", "not_a_git_repository", "no_commits", "shallow_clone", "census_not_run",
                   "task_mining_skipped", "build_failed", "build_environment_missing", "build_timed_out",
-                  "build_unsupported", "code_age_partial", "code_age_not_run", "sync_failed")
+                  "build_unsupported", "code_age_partial", "code_age_not_run", "sync_failed", "tree_not_primary")
 BUILD_REASON = {"build_failed": "build_failed", "environment_missing": "build_environment_missing",
                 "timed_out": "build_timed_out", "unsupported": "build_unsupported"}
 
@@ -3148,7 +3453,7 @@ STRING_FIELDS = [re.compile(p) for p in (
     r"^schema$", r"^kind$", r"^tool$", r"^tool_version$", r"^mode$", r"^status$", r"^status_reasons\[\d+\]$", r"^skip_reason$",
     r"^status_info\.\w+$", r"^dream\.(title|status|text|basis|skip_reason)$",
     r"^measured_at$", r"^label$", r"^tags\[\d+\]$", r"^cutoff$", r"^span\.(first|last)$", r"^git\.(first|last)_commit$",
-    r"^git\.history_note$", r"^history_ref\.(policy|measured)$", r"^sync\.(status|note)$", r"^branches\.(tree_measured_on|source_lines_label|source_lines_method)$", r"^branches\.per_branch\[\d+\]\.last_commit$",
+    r"^git\.history_note$", r"^history_ref\.(policy|measured)$", r"^sync\.(status|note|remote_choice)$", r"^branches\.(tree_measured_on|measured_branch_reason|lfs|source_lines_label|source_lines_method)$", r"^branches\.duplicate_patches\.status$", r"^branches\.per_branch\[\d+\]\.last_commit$", r"^date_check\.\w+$",
     r"^fingerprints\.\w+\[\d+\]$", r"^tree\.(mode_note|code_lines_definition)$", r"^lanes\.\w+$", r"^tests\.frameworks\[\d+\]$",
     r"^build\.(level|build_systems\[\d+\]|engine|engine_version|host_os|reason|status|failure_class)$",
     r"^build\.roots\[\d+\]\.(runner|status|failure_class)$",
@@ -3175,8 +3480,53 @@ STRING_FIELDS = [re.compile(p) for p in (
     r"^commit_buckets\.(pre_2025|human_2025_26|ai_assisted|likely_ai_assisted_after_ai_from|own_lines)\.(label|method|status)$",
 )]
 EMAIL_RX = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-ABS_PATH_RX = re.compile(r"(^|[\s\"'(])(/(Users|home|Volumes|mnt|var|tmp|opt|private)/|[A-Za-z]:\\)")
+ABS_PATH_RX = re.compile(r"(^|[\s\"'(=])(/(Users|home|Volumes|mnt|var|tmp|opt|private|root|srv|data|media|workspace|builds?)/"
+                         r"|[A-Za-z]:[\\/]|\\\\[A-Za-z0-9._-]+\\|~/)")
+SECRET_RX = re.compile(r"\b(AKIA|ASIA)[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{30,}|\bgithub_pat_\w{20,}|\bglpat-[\w-]{20,}|"
+                       r"\bxox[abprs]-[\w-]{10,}|\bsk-[A-Za-z0-9_-]{20,}|\bAIza[0-9A-Za-z_-]{35}|-----BEGIN [A-Z ]*PRIVATE KEY")
+LONG_TOKEN_RX = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9+/_=-]{32,}(?![A-Za-z0-9])")
+FILE_NAME_RX = re.compile(r"\b[\w-]+\.(py|js|jsx|ts|tsx|cs|cpp|cc|c|h|hpp|go|rs|java|kt|swift|m|mm|lua|gd|dart|php|rb|json|"
+                          r"ya?ml|md|txt|unity|prefab|asset|uasset|umap|sql|shader|hlsl|glsl|xml|ini|cfg|toml|sh|bat|ps1)\b", re.I)
+REL_PATH_RX = re.compile(r"\b[\w.-]+[/\\][\w.-]+[/\\][\w.-]+")
 KEY_RX = re.compile(r"^[a-z0-9_]+$|^\d{4}(-\d{2})?$")
+
+
+def revalidate_census(census: dict, repo: Path) -> dict:
+    """census.json is written by add_census.py, which checks every sentence; a hand-edited file skips that, so every
+    sentence is checked again here and any that fails is dropped (counted, never shown)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("add_census_check", str(Path(__file__).resolve().parent / "add_census.py"))
+    ac = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ac)
+    rwords = ac.repo_words(repo)
+    dropped = 0
+
+    def ok(t):
+        nonlocal dropped
+        good = isinstance(t, str) and ac.check(t, rwords) is None and not SECRET_RX.search(t)
+        dropped += not good
+        return good
+    if not isinstance(census, dict):
+        return {}
+    for k in ("themes", "what_could_not_be_assessed"):
+        if isinstance(census.get(k), list):
+            census[k] = [t for t in census[k] if ok(t)]
+    if census.get("summary") is not None and not ok(census["summary"]):
+        census["summary"] = None
+    if isinstance(census.get("ideas"), list):
+        census["ideas"] = [i for i in census["ideas"] if isinstance(i, dict) and ok(i.get("text"))
+                           and (i.get("kind") is None or i.get("kind") in IDEA_KINDS)]
+        census["ideas_by_kind"] = {k: sum(1 for i in census["ideas"] if i.get("kind") == k) for k in IDEA_KINDS}
+    if isinstance(census.get("categories"), dict):
+        census["categories"] = {k: [t for t in (v if isinstance(v, list) else []) if ok(t)]
+                                for k, v in census["categories"].items() if KEY_RX.match(str(k))}
+    for k in ("reviewer", "model", "weights_version"):
+        v = census.get(k)
+        if v is not None and (not isinstance(v, str) or len(v) > 60 or not re.match(r"^[A-Za-z0-9 ._:+()-]*$", v)):
+            census[k] = None
+            dropped += 1
+    census["revalidated_dropped"] = dropped
+    return census
 
 
 def leaves(obj, path=""):
@@ -3207,7 +3557,34 @@ def keys_ok(obj, path="") -> list:
     return bad
 
 
-def boundary(doc: dict, denylist: set) -> list:
+def free_text(path: str) -> bool:
+    """Fields whose text comes from the user, the repo or the agent rather than from this script's fixed wording."""
+    return (path.startswith(("census", "tags")) or path in ("label", "dream.text", "dream.title", "build.engine_version", "code_table.project",
+                                                                      "code_table.engine_version"))
+
+
+def text_problems(path: str, v: str, deny: set, check_names: bool = True) -> list:
+    out = []
+    if EMAIL_RX.search(v):
+        out.append(f"{path}: looks like an email address")
+    if ABS_PATH_RX.search(v):
+        out.append(f"{path}: looks like an absolute path")
+    if SECRET_RX.search(v):
+        out.append(f"{path}: looks like a key or token")
+    if free_text(path):
+        if LONG_TOKEN_RX.search(v):
+            out.append(f"{path}: looks like a key or token")
+        if FILE_NAME_RX.search(v) or REL_PATH_RX.search(v):
+            out.append(f"{path}: looks like a file name or path")
+        low = v.lower()
+        if check_names and any(re.search(r"(?<![a-z0-9])" + re.escape(d) + r"(?![a-z0-9])", low) for d in deny):
+            out.append(f"{path}: contains an author name or email from the history")
+    return out
+
+
+def boundary(doc: dict, denylist: set, label_explicit: bool = False) -> list:
+    """Every string is checked: emails, absolute paths and keys anywhere; file names, paths and authors' names in the
+    free-text fields. A label or tag the user chose is not checked against author names (it is theirs to choose)."""
     problems = keys_ok(doc)
     deny = {d.lower() for d in denylist if d and len(d) >= 4}
     for path, v in leaves(doc):
@@ -3216,16 +3593,8 @@ def boundary(doc: dict, denylist: set) -> list:
         if not any(rx.match(path) for rx in STRING_FIELDS):
             problems.append(f"{path}: text in an undeclared field")
             continue
-        if path in ("label", "code_table.project") or path.startswith("tags"):
-            continue  # chosen by the user
-        if EMAIL_RX.search(v):
-            problems.append(f"{path}: looks like an email address")
-        if ABS_PATH_RX.search(v):
-            problems.append(f"{path}: looks like an absolute path")
-        if path.startswith("census") or path in ("build.engine_version", "dream.text"):
-            low = v.lower()
-            if any(re.search(r"(?<![a-z0-9])" + re.escape(d) + r"(?![a-z0-9])", low) for d in deny):
-                problems.append(f"{path}: contains an author name or email from the history")
+        chosen = path.startswith("tags") or (label_explicit and path in ("label", "code_table.project"))
+        problems += text_problems(path, v, deny, check_names=not chosen)
     return problems
 
 
@@ -3529,13 +3898,27 @@ def render_report(doc: dict) -> str:
                    "failed": "_Sync failed (offline or no access): local branches measured as they are; the remote may hold more._",
                    "no_remote": "_No remote configured: local branches measured as they are._",
                    "skipped": "_Sync skipped (--no-sync): local branches measured as they are._"}.get(sy.get("status"), "")]
-    if br.get("head_was_not_the_fullest_branch") and br.get("tree_measured_on") == "primary_branch_worktree":
-        L += ["", f"_Files and lines were measured on the branch with the most commits ({fmt(br.get('measured_branch_commits'))}), "
-                  f"not the checked-out one ({fmt(br.get('head_commits'))})._"]
+    if br.get("tree_measured_on") == "measured_branch_worktree":
+        L += ["", f"_Files and lines were measured on the {'remote default branch' if br.get('measured_branch_reason') == 'remote_default' else 'branch with the most source'} "
+                  f"({fmt(br.get('measured_branch_commits'))} commits), not the checked-out one ({fmt(br.get('head_commits'))}); "
+                  f"it was checked out temporarily and removed afterwards._"]
+    elif "tree_not_primary" in (doc.get("status_reasons") or []):
+        L += ["", "_The measured branch could not be checked out, so files and lines describe the checkout instead: re-run "
+                  "with more disk space or a shorter output path._"]
+    dp = br.get("duplicate_patches") or {}
+    if dp.get("duplicates"):
+        L += ["", f"_{fmt(dp['duplicates'])} commits are copies of changes already counted (cherry-picks to platform branches, "
+                  "rebases) and are counted once._"]
+    if br.get("lfs") in ("pull_failed", "git_lfs_missing"):
+        L += ["", "_LFS files of the measured branch could not be fetched, so engine content and Blueprint counts are incomplete._"]
+    dc = doc.get("date_check") or {}
+    if dc.get("suspect_commits"):
+        L += ["", f"_{fmt(dc['suspect_commits'])} commits carry author dates far from their commit dates or before a parent's; "
+                  "date-based counts are labelled estimated._"]
     if br.get("branches_with_own_work"):
         L += ["", f"_{fmt(br['branches_with_own_work'])} other branches hold work not on the measured branch: "
                   f"{fmt(br.get('commits_only_on_other_branches'))} commits and about {fmt(br.get('source_lines_added_on_other_branches'))} "
-                  f"source lines added (estimated; platform ports and similar). Commits on every branch are in the history counts._"]
+                  f"source lines not already on it (estimated; platform ports and similar). Commits on every branch are in the history counts._"]
     if ref.get("measured") == "deepest_branch":
         L += ["", f"_History was measured on the deepest branch ({fmt(ref['measured_commits'])} commits) because HEAD holds only "
                   f"{fmt(ref['head_commits'])}. Lines of code and tests describe the checked-out tree; check that branch out to measure its tree._"]
@@ -3858,8 +4241,12 @@ def main(argv=None) -> int:
                     help="do not fetch from the remote first (offline runs); by default every branch and tag is fetched and a "
                          "shallow clone is unshallowed before measuring (refs only: the working tree is never changed)")
     ap.add_argument("--tree", choices=["primary", "head"], default="primary",
-                    help="primary (default) = measure the files of the branch with the most commits, in a temporary worktree "
-                         "when it is not the checkout; head = the checked-out files")
+                    help="primary (default) = measure the files of the remote's default branch (or, if that is empty or "
+                         "trivially small, the branch with the most source), in a temporary worktree when it is not the "
+                         "checkout; head = the checked-out files")
+    ap.add_argument("--remote", action="append", default=[], metavar="NAME",
+                    help="also fetch and count this remote (repeatable). By default only the studio's own remote is "
+                         "counted (origin, else the one the checkout tracks); an engine's upstream or a fork source is not")
     ap.add_argument("--sample-files", type=int, default=400, help="simple mode: source files to read")
     ap.add_argument("--build", choices=["detect", "discover", "full"], default="detect",
                     help="full mode: detect = read manifests (default); discover = build and list tests; full = build and run tests. "
@@ -3917,50 +4304,72 @@ def main(argv=None) -> int:
     simple = a.mode == "simple"
     st = Stages(out, a.force, f"{a.mode}-{VERSION}")
     lanes, reasons, info = {}, [], {}
-    ppl = aires = None
+    ppl = aires = datecheck = None
     state = repo_state(repo)
     label_default = repo.name
     sync = None
     branches_block = None
-    if state["is_git"] and not state["subtree"]:
-        sync = sync_repo(repo, not a.no_sync)
+    dupres = None
+    union, tips, head_sha, primary = [], [], None, None
+    git_top = repo
+    if state["is_git"]:
+        cleanup_worktrees(repo, out)
+        counted, remotes, remote_why = counted_remotes(repo, a.remote)
+        sync = sync_repo(repo, not a.no_sync, counted, remotes)
+        sync["remote_choice"] = remote_why
+        sync["remotes_not_counted"] = len(set(remotes) - set(counted))
         if sync["status"] in ("failed", "partly_fetched"):
             reasons.append("sync_failed")
         state = repo_state(repo)
+    pathspec = ["--", "."] if state["subtree"] else []
+    if state["is_git"] and state["has_commits"]:
         try:
-            head_sha = git(repo, "rev-parse", "HEAD").strip() if state["has_commits"] else None
+            head_sha = git(repo, "rev-parse", "HEAD").strip()
         except RuntimeError:
             head_sha = None
-        primary, tips = pick_primary(repo, head_sha)
-        tree_on = "head"
-        if primary and primary != head_sha and a.tree == "primary":
-            wt = out / ".state" / f"worktree-{primary[:12]}"
-            if not (wt / ".git").exists():
-                if wt.exists():
-                    shutil.rmtree(wt, ignore_errors=True)
-                wt.parent.mkdir(parents=True, exist_ok=True)
-                env_ = {**GIT_ENV, "GIT_LFS_SKIP_SMUDGE": "1"}
-                r_ = subprocess.run(["git", "-C", str(repo), "worktree", "add", "--detach", "--force", str(wt), primary],
-                                    capture_output=True, env=env_, timeout=7200)
-                if r_.returncode != 0:
-                    wt = None
-            if wt:
-                orig = repo
-                import atexit
-                atexit.register(lambda: subprocess.run(["git", "-C", str(orig), "worktree", "remove", "--force", str(wt)],
-                                                       capture_output=True, env=GIT_ENV))
-                repo = wt
-                tree_on = "primary_branch_worktree"
-                state = repo_state(repo)
-        elif primary and primary != head_sha:
-            tree_on = "head (--tree head; a branch with more commits exists)"
+        union = union_revs(head_sha, counted, remotes)
+        tips = branch_tips(repo, counted, head_sha, pathspec)
+        def contains(anc, desc):
+            return subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", anc, desc],
+                                  capture_output=True, env=GIT_ENV).returncode == 0
+        primary, primary_why = pick_primary(tips, sync.get("_default"), head_sha, contains)
+        if a.tree == "head" and not state["bare"]:
+            primary, primary_why = head_sha, "checkout (--tree head)"
+        tree_on = "checkout"
+        if primary and (primary != head_sha or state["bare"]):
+            sub = state.get("prefix") or ""
+            wt, why = make_worktree(repo, out, primary, state)
+            if wt is None:
+                if state["bare"]:
+                    log(f"refused: could not check out the measured branch of a bare repository ({why})")
+                    return 2
+                reasons.append("tree_not_primary")
+                tree_on = "checkout (the measured branch could not be checked out: " + why + ")"
+            else:
+                repo = wt / sub if sub else wt
+                tree_on = "measured_branch_worktree"
+                state = dict(repo_state(repo), bare=False)
+        if a.ref == "all" or a.all_refs:
+            dupres = duplicate_patches(repo, union, primary or head_sha)
+            SKIP_COMMITS.update(dupres.pop("_skip"))
         tip_counts = {t["sha"]: t["commits"] for t in tips}
-        branches_block = {"branch_tips": len(tips), "tree_measured_on": tree_on,
+        branches_block = {"branch_tips": len(tips), "tree_measured_on": tree_on, "measured_branch_reason": primary_why,
                           "measured_branch_commits": tip_counts.get(primary), "head_commits": tip_counts.get(head_sha),
-                          "head_was_not_the_fullest_branch": bool(primary and head_sha and primary != head_sha)}
+                          "head_was_not_the_measured_branch": bool(primary and head_sha and primary != head_sha),
+                          "duplicate_patches": dupres, "lfs": WT_LFS.get("status")}
         if primary:
-            branches_block.update(other_branches(orig if tree_on == "primary_branch_worktree" else repo, primary, tips))
-    pathspec = ["--", "."] if state["subtree"] else []
+            branches_block.update(other_branches(repo, primary, tips, union, pathspec))
+        # cache key: every counted ref, the checkout, the measured branch, and local edits when the checkout is measured
+        refs_now = git(repo, "for-each-ref", "--format=%(objectname)", "refs/heads", "refs/tags",
+                       *[f"refs/remotes/{r}" for r in counted])
+        dirty = ""
+        if tree_on == "checkout":
+            try:
+                dirty = git(repo, "status", "--porcelain", "-uall", timeout=600)
+            except RuntimeError:
+                dirty = "unknown"
+        st.prefix = f"{a.mode}-{VERSION}-" + h("|".join([refs_now, str(head_sha), str(primary), ",".join(counted),
+                                                            a.ref, str(a.all_refs), a.tree, dirty]), 12)
     ref = None
     head_fp = measured_fp = None
     if not state["is_git"]:
@@ -3972,7 +4381,8 @@ def main(argv=None) -> int:
         reasons.append("no_commits")
         lanes["history"] = "not run: the repository has no commits yet"
     else:
-        ref = st.run("ref", lambda: choose_ref(repo, "all" if a.all_refs else a.ref, pathspec))
+        nskip = len(SKIP_COMMITS & set(rev_list(repo, *union, *pathspec))) if SKIP_COMMITS else 0
+        ref = st.run("ref", lambda: choose_ref(repo, "all" if a.all_refs else a.ref, pathspec, union, tips, head_sha, nskip))
         gitres = st.run("git", lambda: stage_git(repo, a.cutoff, ref["_rev"], not simple, pathspec))
         lanes["history"] = ("metadata only" if simple else "full census with lines changed") + (
             "; folder inside a larger repository, history limited to this folder" if state["subtree"] else "")
@@ -3984,9 +4394,10 @@ def main(argv=None) -> int:
             aires = st.run(f"ai-{a.cutoff}-{a.cutoff_early}-{a.pace_threshold}",
                            lambda: stage_ai(repo, ref["_rev"], pathspec, a.cutoff, a.cutoff_early, a.pace_threshold))
             lanes["ai_check"] = "every commit: trailers, agent accounts, marker lines, AI config files and pace"
+            datecheck = st.run("dates", lambda: stage_dates(repo, ref["_rev"], pathspec))
         try:
-            head_fp = h("head:" + git(repo, "rev-parse", "HEAD").strip(), 32)
-            measured_fp = h("head:" + git(repo, "rev-parse", ref["_rev"][0]).strip(), 32) if not ref["_rev"][0].startswith("--") else None
+            head_fp = h("head:" + (head_sha or git(repo, "rev-parse", "HEAD").strip()), 32)
+            measured_fp = h("head:" + git(repo, "rev-parse", ref["_rev"][0]).strip(), 32) if ref["measured"] != "all_refs" else None
         except RuntimeError:
             pass
     tree = st.run("tree", lambda: stage_tree(repo, a.sample_files if simple else None))
@@ -4030,7 +4441,7 @@ def main(argv=None) -> int:
     if not simple:
         cp = out / "census.json"
         if cp.exists():
-            census = json.loads(cp.read_text("utf-8"))
+            census = revalidate_census(json.loads(cp.read_text("utf-8")), repo)
             lanes["review"] = "census recorded (the session's AI model read the source)"
         else:
             lanes["review"] = "not run: a full run needs the reviewer census and task mining (see add_census.py)"
@@ -4067,7 +4478,8 @@ def main(argv=None) -> int:
         "measured_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "label": a.label or label_default, "tags": a.tag, "cutoff": a.cutoff,
         "span": {"first": gitres["first_commit"], "last": gitres["last_commit"]},
-        "lanes": lanes, "history_ref": ref_block, "sync": sync, "branches": branches_block,
+        "lanes": lanes, "history_ref": ref_block,
+        "sync": {k: v for k, v in sync.items() if not k.startswith("_")} if sync else None, "branches": branches_block,
         "fingerprints": dict(gitres["_fingerprints"], content_sketch=tree["_content_sketch"]),
         "git": {k: v for k, v in gitres.items() if not k.startswith("_")},
         "tree": {k: v for k, v in tree.items() if not k.startswith("_")},
@@ -4204,10 +4616,35 @@ def main(argv=None) -> int:
     doc["recommendation"] = recommend(doc)
     doc["code_table"] = code_table(doc, own, a.project_type)
     doc["labels"] = labels_for(doc, simple)
+    doc["date_check"] = datecheck
+    if datecheck and datecheck.get("suspect_commits"):
+        why = (f"{datecheck['suspect_commits']} commits carry author dates far from their commit dates or before a "
+               "parent's, so date-based counts rest partly on dates the committer chose")
+        for k_ in ("git.pre_cutoff_commits", "git.pre_chatgpt_commits", "cutoffs.pre_2025", "cutoffs.pre_chatgpt",
+                   "git.first_commit"):
+            if k_ in doc["labels"] and doc["labels"][k_]["label"] == "verified":
+                doc["labels"][k_] = {"label": "estimated", "method": why}
+        def soften(o):
+            if isinstance(o, dict):
+                if o.get("label") == "verified":
+                    o["label"] = "estimated"
+                    o["method"] = (o.get("method") + "; " if o.get("method") else "") + why
+                for v_ in o.values():
+                    soften(v_)
+            elif isinstance(o, list):
+                for v_ in o:
+                    soften(v_)
+        soften(doc.get("commit_buckets"))
     doc["privacy"] = {"authors": "counted, never named", "paths": "not emitted", "messages": "not emitted",
                       "review_lane": "the reviewer census is written by the AI model of the session running the skill, "
-                                     "which reads the source under the user's own account; the script itself makes no network calls"}
+                                     "which reads the source under the user's own account; the script's only network use is a read-only git "
+                                     "fetch from the repo's own remote (and, if asked, --install and LFS downloads); "
+                                     "it uploads nothing"}
     deny = author_denylist(repo) if state["is_git"] else set()
+    if not a.label and text_problems("label", doc["label"], {d.lower() for d in deny if d and len(d) >= 4}):
+        if (doc.get("code_table") or {}).get("project") == doc["label"]:
+            doc["code_table"]["project"] = "repo"
+        doc["label"] = "repo"  # the folder name would leak a name, path or key
     dm = dream_mod()
     doc["dream"] = dm.pending()
     doc["dream"] = dm.resolve(out, dm.ground_text(doc, render_report(doc)), a.no_dream, deny)
@@ -4242,7 +4679,7 @@ def main(argv=None) -> int:
                          "scripts_digest": scripts_digest(), "payload_digest": None}
     doc["provenance"]["payload_digest"] = payload_digest(doc)
 
-    problems = boundary(doc, deny)
+    problems = boundary(doc, deny, label_explicit=bool(a.label))
     if problems:
         log("output boundary refused the document, nothing written:")
         for p_ in problems[:20]:

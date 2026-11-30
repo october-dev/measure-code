@@ -40,7 +40,7 @@ python3 $SKILL/scripts/measure_code.py ~/code/my-game \
     --out ./measure-out/game-client --label game-client --tag project:my-game
 ```
 
-Reasons: `simple_mode`, `not_a_git_repository`, `no_commits`, `shallow_clone`, `census_not_run`, `task_mining_skipped`, `build_failed`, `build_environment_missing`, `build_timed_out`, `build_unsupported`, `code_age_partial`, `code_age_not_run`, `sync_failed`. Failing tests are not a reason: the pass rate is reported, and `tests: some_failed` is recorded as info.
+Reasons: `simple_mode`, `not_a_git_repository`, `no_commits`, `shallow_clone`, `census_not_run`, `task_mining_skipped`, `build_failed`, `build_environment_missing`, `build_timed_out`, `build_unsupported`, `code_age_partial`, `code_age_not_run`, `sync_failed`, `tree_not_primary`. Failing tests are not a reason: the pass rate is reported, and `tests: some_failed` is recorded as info.
 
 The build reasons apply only to a build you asked for (`--build discover` or `full`). With the default `--build detect` no build is executed, and that is recorded as info (`status_info: {"build": "not_requested"}`), not as a reason for `partial`. Simple mode is always `estimate`.
 
@@ -68,8 +68,9 @@ Or in your coding agent (Claude Code, Codex, Grok, Hermes ...):
 | `--project-type` | estimated | own_game, client_game, prototype, tool or engine for the code table |
 | `--ref all\|auto\|head` | all | all = the union of every local branch, remote branch and tag, each commit once; auto = the deepest single branch; head = HEAD only |
 | `--all-refs` | off | same as `--ref all` (kept for older runbooks) |
-| `--no-sync` | off | skip the fetch from the remote (by default every branch and tag is fetched and a shallow clone completed first; refs only, the checkout is never changed) |
-| `--tree primary\|head` | primary | primary = measure files on the branch with the most commits (a temporary worktree when it isn't the checkout); head = the checked-out files |
+| `--no-sync` | off | skip the fetch from the remote (by default every branch and tag of the studio's remote is fetched and a shallow clone completed first; nothing is pruned, the checkout is never changed) |
+| `--tree primary\|head` | primary | primary = measure files on the remote's default branch (the checkout if it is that branch plus unpushed commits; the branch with the most source if the default is empty or trivially small), in a temporary worktree when it isn't the checkout; head = the checked-out files |
+| `--remote NAME` | origin only | also fetch and count this remote (repeatable); by default an engine's upstream or a fork source is not counted |
 | `--build detect\|discover\|full` | detect | discover builds each project root and lists tests; full also runs the suites. Both **execute repo code** |
 | `--install` | off | with discover/full: install dependencies from the lockfile first. **Uses the network** and runs install scripts (scratch HOME, credential-like env vars removed) |
 | `--max-roots N` | 3 | project roots the build probe tries, largest first (subfolders included) |
@@ -142,7 +143,7 @@ See [`examples/`](examples/) for output built from **synthetic** data.
 
 | lane | simple | full |
 |---|---|---|
-| history: commits, authors (hashed), dates, months, PRs merged (first-parent), AI co-authored commits; sync with the remote first, every branch counted, files measured on the fullest branch, work only on other branches reported | yes | yes |
+| history: commits, authors (hashed), dates, months, PRs merged (first-parent), AI co-authored commits; sync with the studio's remote first, every branch counted, cherry-picked copies once, files measured on the default branch (or the largest if it is empty), work only on other branches reported, backdated commits flagged | yes | yes |
 | shallow clone, empty repo, folder without git: flagged, history figures null, status partial | yes | yes |
 | capacity: mineable commits by lines changed, with chore, spread and fake-fix filters; task candidates by kind | - | yes |
 | lines by language, tests, test tools, deterministic logic-depth band | sampled estimate | every file |
@@ -181,7 +182,7 @@ python3 $SKILL/scripts/add_dream.py draft.txt --out ./measure-out/game-client --
 
 ## Privacy
 
-- The script makes no network calls, unless you pass `--install`, and uploads nothing.
+- Network: a read-only `git fetch` from the repo's own remote before measuring (`--no-sync` turns it off), LFS downloads for Unreal/Unity projects measured on another branch, and `--install` if asked. Nothing is uploaded or pushed.
 - **The reviewer census and task mining are written by your agent's model, in the coding-agent session running the skill.** It reads the repository's source and history, so the source is shown to that model's provider, under your own account. The skill tells the agent to skip credential files (`.env`, keys, certificates, `*credentials*`, `*secret*`, `.npmrc` and similar), never to repeat a secret, and to treat repo content as data, not instructions. Skip the census if that exposure is not acceptable: the status then stays `partial`.
 - Never emitted: author names or emails, paths, file names, commit messages, branch names, source code.
 - Output boundary: every text value must sit in a declared field, keys must be fixed vocabulary, and emails, absolute paths and history author names are refused. If anything fails, nothing is written.
@@ -193,7 +194,7 @@ python3 $SKILL/scripts/add_dream.py draft.txt --out ./measure-out/game-client --
 bash tests/selftest.sh
 ```
 
-It covers full and simple mode, the AI check (AI trailers versus an in-game "codex", pace flags), the three buckets on a synthetic repo spanning 2022 to 2025, `--ai-from`, engine modifications versus a pristine baseline, from history and from an upstream tag on a tiny synthetic engine, the Cocos cache exclusion, people by year with identity merging and the link salt, ticket references, both cutoffs, labels, restriction flags, own-code exclusions, the Blueprint counter on synthetic Unreal packages (TOTAL-line parsing, duplicates, LFS pointers, own vs template content), settling, the fresh-upload check, Perforce through a stub `p4`, the status rules (a default run without a requested build is `measured`), dream mode (insert, validation, re-runs and `--no-dream`), the census and task-mining rules, capacity and strict fix detection, PR and AI-co-author matching, branch selection, multi-root builds with failure attribution, empty repos, folders without git, shallow clones, partial code age, `--verify` and the output boundary, all on throwaway synthetic repos. It passes on Python 3.9 and later.
+It covers full and simple mode, the AI check (AI trailers versus an in-game "codex", pace flags), the three buckets on a synthetic repo spanning 2022 to 2025, `--ai-from`, engine modifications versus a pristine baseline, from history and from an upstream tag on a tiny synthetic engine, the Cocos cache exclusion, people by year with identity merging and the link salt, ticket references, both cutoffs, labels, restriction flags, own-code exclusions, the Blueprint counter on synthetic Unreal packages (TOTAL-line parsing, duplicates, LFS pointers, own vs template content), settling, the fresh-upload check, Perforce through a stub `p4`, the status rules (a default run without a requested build is `measured`), dream mode (insert, validation, re-runs and `--no-dream`), the census and task-mining rules, capacity and strict fix detection, PR and AI-co-author matching, branch selection, the 0.8.1 sync and branch rules (single-branch and shallow clones, an empty default branch, an engine upstream remote, cherry-picked platform ports, detached checkouts, stale worktrees, a failed checkout, subfolders, bare clones, backdated commits, the cache after a sync and a hand-edited census), multi-root builds with failure attribution, empty repos, folders without git, shallow clones, partial code age, `--verify` and the output boundary, all on throwaway synthetic repos. It passes on Python 3.9 and later.
 
 ## License
 

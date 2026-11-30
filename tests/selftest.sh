@@ -126,7 +126,7 @@ import csv, json, sys, pathlib
 w = pathlib.Path(sys.argv[1])
 load = lambda p: json.loads((w / p / "measure.json").read_text())
 d = load("full")
-assert d["schema"] == "october.measure/v1" and d["kind"] == "code" and d["mode"] == "full" and d["tool_version"] == "0.8.0"
+assert d["schema"] == "october.measure/v1" and d["kind"] == "code" and d["mode"] == "full" and d["tool_version"] == "0.8.1"
 g = d["git"]
 assert g["commits"] == 9 and g["authors_human"] == 4 and g["authors_bot"] == 1, g
 assert g["pre_cutoff_commits"] == 2 and g["history_complete"] is True, g
@@ -708,42 +708,128 @@ assert all(e["modified_loc"] == 0 for e in c["engine_sources"])
 print("selftest: AI check, pace flags, buckets, --ai-from, engine baseline and Cocos caches OK")
 PYEOF
 
-# 0.8.0: sync with the remote and measure every branch. The remote has an empty 'main' next to a full 'master', plus
-# platform branches; the local copy is a single-branch clone of 'main' that is also behind.
-R="$WORK/remote-src"; mkdir -p "$R" && cd "$R" && git init -q -b master
+# 0.8.1: sync, every branch, the right branch, the studio's own remote, cherry-picks once, the cache, the boundary.
+X="$WORK/x"; mkdir -p "$X"
+mc() { "$PY" "$M" "$@" --no-dream >/dev/null 2>&1; }
+# A remote whose default is master; an orphan, README-only main; console and mobile ports; a single-branch clone of main.
+R="$X/remote-src"; mkdir -p "$R" && cd "$R" && git init -q -b master
 for i in $(seq 1 12); do printf "def f$i():\n    return $i\n" > "m$i.py"; commit_as "2023-0$(( (i % 9) + 1 ))-02T10:00:00Z" "Dev One" "one@example.com" "game step $i"; done
-git checkout -q -b console && for i in 1 2 3; do printf "def c$i():\n    return $i\n    # port\n" > "port$i.py"; commit_as "2024-01-0${i}T10:00:00Z" "Dev Two" "two@example.com" "port $i"; done
-git checkout -q master && git checkout -q -b mobile && for i in 1 2; do printf "def mob$i():\n    return $i\n" > "mob$i.py"; commit_as "2024-02-0${i}T10:00:00Z" "Dev Two" "two@example.com" "handheld $i"; done
+git checkout -q -b console && for i in 1 2 3; do printf "def c$i():\n    return $i * 2\n    # port\n" > "port$i.py"; commit_as "2024-01-0${i}T10:00:00Z" "Dev Two" "two@example.com" "port $i"; done
+git checkout -q master && git checkout -q -b mobile && for i in 1 2; do printf "def mob$i():\n    return $i * 3\n" > "mob$i.py"; commit_as "2024-02-0${i}T10:00:00Z" "Dev Two" "two@example.com" "handheld $i"; done
 git checkout -q --orphan main && git rm -rqf . && printf '# readme\n' > README.md && commit_as "2025-03-01T10:00:00Z" "Dev One" "one@example.com" "empty main"
 git checkout -q master
+git clone -q --single-branch --branch main "file://$R" "$X/clone-main"
+cd "$R" && printf "def late():\n    return 0\n" > late.py && commit_as "2024-05-01T10:00:00Z" "Dev One" "one@example.com" "late master commit"
 cd "$WORK"
-git clone -q --single-branch --branch main "file://$R" "$WORK/clone-main"
-cd "$R" && git checkout -q master && printf "def late():\n    return 0\n" > late.py && commit_as "2024-05-01T10:00:00Z" "Dev One" "one@example.com" "late master commit" && cd "$WORK"
-"$PY" "$M" "$WORK/clone-main" --out "$WORK/o-sync" --mode simple >/dev/null
-"$PY" "$M" "$WORK/clone-main" --out "$WORK/o-nosync-head" --mode simple --no-sync --ref head --tree head --force >/dev/null
-"$PY" - "$WORK" <<'PYEOF2'
+mc "$X/clone-main" --out "$X/o-sync" --mode simple
+mc "$X/clone-main" --out "$X/o-nosync-head" --mode simple --no-sync --ref head --tree head
+cd "$R" && printf "def later():\n    return 1\n" > later.py && commit_as "2024-06-01T10:00:00Z" "Dev One" "one@example.com" "later" \
+  && printf "def last():\n    return 2\n" > last.py && commit_as "2024-07-01T10:00:00Z" "Dev One" "one@example.com" "last" \
+  && git branch -q -D mobile && cd "$WORK"
+mc "$X/clone-main" --out "$X/o-sync" --mode simple                      # same output folder, no --force
+# README-only default branch, a full master and a long orphan docs branch
+D="$X/docs-remote"; mkdir -p "$D" && cd "$D" && git init -q -b main && printf '# x\n' > README.md && commit_as "2022-01-01T10:00:00Z" "Dev One" "one@example.com" "readme"
+git checkout -q --orphan master && git rm -rqf . && for i in 1 2 3 4; do printf "def g$i(a):\n    if a:\n        return a + $i\n    return $i\n" > "g$i.py"; commit_as "2022-02-0${i}T10:00:00Z" "Dev One" "one@example.com" "g $i"; done
+git checkout -q --orphan docs && git rm -rqf . && for i in 1 2 3 4 5 6 7; do printf "# page $i\n" > "p$i.md"; commit_as "2022-03-0${i}T10:00:00Z" "Dev One" "one@example.com" "doc $i"; done
+printf 'x = 1\n' > tool.py && commit_as "2022-03-09T10:00:00Z" "Dev One" "one@example.com" "doc tool"
+git checkout -q main && git clone -q "file://$D" "$X/docs-clone" && cd "$WORK"
+mc "$X/docs-clone" --out "$X/o-docs" --mode simple
+# A studio fork with an engine's upstream remote fetched next to origin
+U="$X/upstream"; mkdir -p "$U" && cd "$U" && git init -q -b main && printf 'int core(void) { return 1; }\n' > core.c && commit_as "2021-01-01T10:00:00Z" "Up One" "up1@example.org" "core"
+git clone -q "file://$U" "$X/origin-fork" && cd "$X/origin-fork" && printf 'int game(void) { return 2; }\n' > game.c && commit_as "2022-01-01T10:00:00Z" "Dev One" "one@example.com" "game"
+cd "$U" && for i in $(seq 1 12); do printf "int u$i(void) { return $i; }\n" > "u$i.c"; commit_as "2023-01-1${i: -1}T10:00:00Z" "Up $i" "up$i@example.org" "upstream $i"; done
+git clone -q "file://$X/origin-fork" "$X/studio" && cd "$X/studio" && git remote add upstream "file://$U" && git fetch -q upstream && cd "$WORK"
+mc "$X/studio" --out "$X/o-up" --mode simple
+mc "$X/studio" --out "$X/o-up2" --mode simple --remote upstream
+# Nine same-day changes cherry-picked to two platform branches
+CP="$X/picks"; mkdir -p "$CP" && cd "$CP" && git init -q -b main && printf 'def base():\n    return 0\n' > base.py && commit_as "2024-12-01T10:00:00Z" "Dev One" "one@example.com" "base"
+git checkout -q -b xbox && git checkout -q -b ps && git checkout -q main
+for i in $(seq 1 9); do printf "def fix$i():\n    return $i\n" > "fix$i.py"; commit_as "2025-03-01T1${i}:00:00Z" "Dev One" "one@example.com" "fix $i"; done
+for br in xbox ps; do git checkout -q $br; for c in $(git rev-list --reverse main~9..main); do GIT_COMMITTER_DATE="2025-03-0$([ $br = xbox ] && echo 2 || echo 3)T10:00:00Z" git -c user.name="Dev One" -c user.email=one@example.com cherry-pick $c >/dev/null; done; done
+git checkout -q main && cd "$WORK"
+mc "$CP" --out "$X/o-picks" --mode simple
+# Detached checkout with two local commits, a backdated commit, and a stale temporary worktree from a killed run
+DH="$X/detached"; git clone -q "file://$CP" "$DH" && cd "$DH" && git checkout -q --detach && printf 'def d1():\n    return 1\n' > d1.py && commit_as "2025-04-01T10:00:00Z" "Dev One" "one@example.com" "d1" \
+  && printf 'def d2():\n    return 2\n' > d2.py && commit_as "2025-04-02T10:00:00Z" "Dev One" "one@example.com" "d2"
+git add -A && GIT_AUTHOR_DATE="2019-01-01T10:00:00Z" GIT_COMMITTER_DATE="2025-04-03T10:00:00Z" git -c user.name="Dev One" -c user.email=one@example.com commit -q --allow-empty -m "backdated"
+mkdir -p "$X/o-det/.state" && git -C "$DH" worktree add -q --detach "$X/o-det/.state/wt-deadbeef" HEAD~1 && cd "$WORK"
+mc "$DH" --out "$X/o-det" --mode simple
+# Worktree that cannot be created: falls back with a status reason
+mkdir -p "$X/o-wtfail/.state" && touch "$X/o-wtfail/.state/wt-$(git -C "$R" rev-parse master | cut -c1-8)"
+mc "$X/clone-main" --out "$X/o-wtfail" --mode simple
+# A subfolder of a clone that is behind; a bare clone; a Unity version with junk after it
+git clone -q "file://$R" "$X/sub-clone" && git -C "$X/sub-clone" reset -q --hard HEAD~2 && mkdir -p "$X/sub-clone/tools" && printf 'x = 1\n' > "$X/sub-clone/tools/t.py"
+mc "$X/sub-clone/tools" --out "$X/o-sub" --mode simple --tree head
+git clone -q --bare "file://$R" "$X/bare.git"
+mc "$X/bare.git" --out "$X/o-bare" --mode simple
+UN="$X/unity"; mkdir -p "$UN/Assets" "$UN/ProjectSettings" && cd "$UN" && git init -q -b main && printf 'm_EditorVersion: 2021.3.4f1_x@evil.example\n' > ProjectSettings/ProjectVersion.txt \
+  && printf 'class A {}\n' > Assets/A.cs && commit_as "2022-01-01T10:00:00Z" "Dev One" "one@example.com" "unity" && cd "$WORK"
+mc "$UN" --out "$X/o-unity" --mode simple
+# Census hand-edited after add_census, a folder name that is a token, a tag that is an email
+mkdir -p "$X/o-census" && "$PY" - "$WORK/full/census.json" "$X/o-census/census.json" <<'CEOF'
+import json, sys
+c = json.load(open(sys.argv[1]))
+c["summary"] = "Boss logic lives in Assets/Scripts/Boss.cs on branch release/xbox"
+c["themes"] = ["AKIAABCDEFGHIJKLMNOP leaked", "Handles input and saving across scenes"]
+c["ideas"] = [{"kind": "net_new", "text": "Ask J. Roe about ghp_abcdefghijklmnopqrstuvwxyz0123456789"}]
+c["what_could_not_be_assessed"] = ["see C:\\Users\\dev\\notes for the rest"]
+json.dump(c, open(sys.argv[2], "w"))
+CEOF
+TOK="$X/ghp_abcdefghijklmnopqrstuvwxyz0123456789"; git clone -q "file://$CP" "$TOK"
+"$PY" "$M" "$TOK" --out "$X/o-census" --no-dream --build detect --blame-seconds 0 >/dev/null 2>&1 || true
+set +e; "$PY" "$M" "$CP" --out "$X/o-badtag" --mode simple --tag "owner:dev@example.com" >/dev/null 2>&1; BADTAG=$?; set -e
+UPX="$(printf '%s' "$X/clone-main" | tr 'a-z' 'A-Z')"
+if [ -d "$UPX" ]; then mc "$UPX" --out "$X/o-case" --mode simple; fi   # case-insensitive disks: another spelling is not a subfolder
+"$PY" - "$X" "$BADTAG" <<'PYEOF2'
 import json, sys, pathlib, subprocess
-w = pathlib.Path(sys.argv[1])
-d = json.loads((w / "o-sync/measure.json").read_text())
-assert d["tool_version"] == "0.8.0"
+x = pathlib.Path(sys.argv[1])
+L = lambda o: json.loads((x / o / "measure.json").read_text())
+d = L("o-sync")
+assert d["tool_version"] == "0.8.1"
 s, b, r = d["sync"], d["branches"], d["history_ref"]
-assert s["status"] == "fetched" and s["remotes_fetched"] == 1 and s["commits_fetched"] > 0, s
-assert r["policy"] == "all" and r["measured"] == "all_refs", r
-assert d["git"]["commits"] == 12 + 1 + 3 + 2 + 1, ("union of every branch, each commit once", d["git"]["commits"])
-assert b["head_was_not_the_fullest_branch"] is True and b["tree_measured_on"] == "primary_branch_worktree", b
-assert b["measured_branch_commits"] == 15, ("the branch with the most commits", b)
-assert b["branches_with_own_work"] == 3 and b["commits_only_on_other_branches"] == 2 + 1 + 1, b
-assert b["source_lines_added_on_other_branches"] == 4 + 2 and all(x["source_lines_added"] is not None for x in b["per_branch"]), b
-assert d["tree"]["source_files"] >= 12, ("files of the full branch, not the empty main", d["tree"]["source_files"])
-wt = subprocess.run(["git", "-C", str(w / "clone-main"), "worktree", "list"], capture_output=True, text=True).stdout
+assert s["status"] == "fetched" and s["remotes_counted"] == 1 and s["commits_fetched"] == 2, ("re-run fetched the 2 new commits", s)
+assert d["git"]["commits"] == 12 + 3 + 3 + 2 + 1, ("cache recomputed after the sync; the deleted mobile branch is kept (no prune)", d["git"]["commits"])
+assert b["measured_branch_reason"] == "remote_default" and b["tree_measured_on"] == "measured_branch_worktree", b
+assert b["measured_branch_commits"] == 15 and d["tree"]["source_files"] == 15, (b, d["tree"]["source_files"])
+assert b["commits_only_on_other_branches"] == 3 + 2 + 1 and b["source_lines_added_on_other_branches"] == 9 + 4, b
+assert r["policy"] == "all" and r["measured"] == "all_refs" and r["duplicate_patch_commits"] == 0, r
+wt = subprocess.run(["git", "-C", str(x / "clone-main"), "worktree", "list"], capture_output=True, text=True).stdout
 assert len(wt.strip().splitlines()) == 1, ("temporary worktree removed", wt)
-cur = subprocess.run(["git", "-C", str(w / "clone-main"), "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True).stdout.strip()
-assert cur == "main", "the user's checkout is never changed"
-n = json.loads((w / "o-nosync-head/measure.json").read_text())
-assert n["sync"]["status"] == "skipped" and n["history_ref"]["measured"] == "head", n["sync"]
-text = (w / "o-sync/measure.json").read_text() + (w / "o-sync/report.md").read_text()
-for leak in ("port1", "mob1", "master", "Dev Two", "two@example.com", "handheld"):
+assert subprocess.run(["git", "-C", str(x / "clone-main"), "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True).stdout.strip() == "main"
+n = L("o-nosync-head")
+assert n["sync"]["status"] == "skipped" and n["history_ref"]["measured"] == "head" and n["git"]["commits"] == 1, n["sync"]
+dc = L("o-docs")["branches"]
+assert dc["measured_branch_reason"].startswith("largest_source_tree") and L("o-docs")["tree"]["source_files"] == 4, dc
+up, up2 = L("o-up"), L("o-up2")
+assert up["sync"]["remotes_not_counted"] == 1 and up["git"]["commits"] == 2 and up["people"]["merged_people"] == 2, (up["git"]["commits"], up["people"]["merged_people"])
+assert up2["git"]["commits"] == 14, up2["git"]["commits"]
+pk = L("o-picks")
+assert pk["branches"]["duplicate_patches"]["duplicates"] == 18 and pk["git"]["commits"] == 10, (pk["branches"]["duplicate_patches"], pk["git"]["commits"])
+assert pk["commit_buckets"]["ai_assisted"]["commits"] == 0 and pk["history_ref"]["commits_raw"] == 28, (pk["commit_buckets"]["ai_assisted"], pk["history_ref"])
+assert pk["branches"]["source_lines_added_on_other_branches"] == 0, pk["branches"]
+de = L("o-det")
+assert de["git"]["commits"] == 10 + 3 and de["branches"]["measured_branch_reason"] == "checkout_ahead_of_remote_default", (de["git"]["commits"], de["branches"])
+assert de["date_check"]["suspect_commits"] == 1 and de["labels"]["cutoffs.pre_2025"]["label"] == "estimated", de["date_check"]
+assert not (x / "o-det/.state/wt-deadbeef").exists()
+assert len(subprocess.run(["git", "-C", str(x / "detached"), "worktree", "list"], capture_output=True, text=True).stdout.strip().splitlines()) == 1
+wf = L("o-wtfail")
+assert "tree_not_primary" in wf["status_reasons"] and wf["branches"]["tree_measured_on"].startswith("checkout"), wf["status_reasons"]
+if (x / "o-case/measure.json").exists():
+    assert "inside a larger" not in L("o-case")["lanes"]["history"] and L("o-case")["git"]["commits"] == 21, L("o-case")["lanes"]
+sb = L("o-sub")
+assert sb["sync"]["status"] == "fetched" and sb["sync"]["commits_fetched"] == 0, sb["sync"]
+ba = L("o-bare")
+assert ba["tree"]["source_files"] == 15 and ba["branches"]["tree_measured_on"] == "measured_branch_worktree", (ba["tree"]["source_files"], ba["branches"])
+assert L("o-unity")["build"]["engine_version"] == "2021.3.4f1", L("o-unity")["build"]["engine_version"]
+c = L("o-census")
+assert c["label"] == "repo" and c["census"]["summary"] is None and c["census"]["revalidated_dropped"] >= 4, (c["label"], c["census"])
+assert c["census"]["themes"] == ["Handles input and saving across scenes"] and c["census"]["ideas"] == [], c["census"]
+assert c["census"]["what_could_not_be_assessed"] == [], c["census"]
+assert sys.argv[2] == "2" and not (x / "o-badtag/measure.json").exists(), "a tag holding an email stops the run"
+text = "".join((x / o / f).read_text() for o in ("o-sync", "o-up", "o-picks", "o-det", "o-census", "o-bare") for f in ("measure.json", "report.md"))
+for leak in ("port1", "mob1", "master", "xbox", "Dev Two", "two@example.com", "handheld", "Up 3", "up3@example", "Boss",
+             "AKIAABCDEFGHIJKLMNOP", "ghp_abc", "J. Roe", "Users", "evil"):
     assert leak not in text, leak
-print("selftest: sync, every branch, fullest-branch tree OK")
+print("selftest: 0.8.1 sync, branch choice, own remote, cherry-picks, cache, worktrees, dates, bare, boundary OK")
 PYEOF2
 echo "selftest: passed"
